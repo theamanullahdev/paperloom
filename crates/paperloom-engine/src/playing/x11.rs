@@ -4,6 +4,7 @@
 use std::error::Error;
 
 use super::{Order, Talk};
+use crate::light::{self, End};
 use crate::libmpv::{Error as MpvError, Mpv};
 use crate::link;
 
@@ -27,6 +28,10 @@ pub fn new_player(window: u32) -> Result<Mpv, MpvError> {
 }
 
 pub fn run(mut talk: Talk, window: u32) -> Result<(), Box<dyn Error>> {
+    let mut stand_in = match light::run(&mut talk, |_| light::x11::X11::open(window))? {
+        End::Quit => return Ok(()),
+        End::Mpv(output) => output,
+    };
     let wake = super::open_wake()?;
     let mpv = new_player(window)?;
     talk.watch(&mpv)?;
@@ -34,6 +39,7 @@ pub fn run(mut talk: Talk, window: u32) -> Result<(), Box<dyn Error>> {
         if talk.events(&mpv) {
             // mpv draws the first frame just before it says it has begun.
             talk.shown(&mpv);
+            drop(stand_in.take());
         }
         while let Some(order) = talk.order(&mpv, true) {
             match order {

@@ -38,6 +38,8 @@ mod idle_x11;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod libmpv;
 #[cfg(all(unix, not(target_os = "macos")))]
+mod light;
+#[cfg(all(unix, not(target_os = "macos")))]
 mod link;
 mod lock_screen;
 mod mpv;

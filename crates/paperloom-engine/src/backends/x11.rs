@@ -32,6 +32,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::host::{Desktop, Heard};
 use crate::idle_x11::IdleAlarm;
+use crate::light::LIGHT;
 use crate::pause::PauseDetector;
 use crate::picture::{self, Verdict, Watch, MAX_REBUILDS};
 use crate::player;
@@ -99,9 +100,14 @@ impl X11 {
         match self.watch.judge(picture::look(&self.conn, self.window, self.placement.screen)) {
             Verdict::KeepLooking => return,
             Verdict::Seen => log::info(&format!("picture is on screen ({})", player::output(mpv))),
-            Verdict::GiveUp => log::error(&format!("wallpaper is still black after {MAX_REBUILDS} rebuilds; leaving it ({})", player::output(mpv))),
+            Verdict::GiveUp => {
+                log::error(&format!("wallpaper is still black after {MAX_REBUILDS} rebuilds; leaving it ({})", player::output(mpv)));
+                // So it was the clip, not the player.
+                let _ = mpv.set_property(LIGHT, "yes");
+            }
             Verdict::Rebuild(attempt) => {
                 log::warn(&format!("wallpaper is black ({}): new window and player, try {attempt} of {MAX_REBUILDS}", player::output(mpv)));
+                let _ = mpv.set_property(LIGHT, "no");
                 match create_window(&self.conn, &self.screen, self.placement.area) {
                     Ok(window) => {
                         let _ = self.conn.destroy_window(std::mem::replace(&mut self.window, window));

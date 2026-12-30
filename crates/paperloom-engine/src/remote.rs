@@ -23,6 +23,7 @@ use paperloom_common::log;
 
 pub use crate::libmpv::Error;
 use crate::libmpv::{Give, Take};
+use crate::light::{self, LIGHT};
 use crate::link::Link;
 
 /// A pause this long ends the player. Shorter ones (a glance at a fullscreen
@@ -62,6 +63,14 @@ struct Player {
     resting: bool,
 }
 
+impl Player {
+    fn end(self) {
+        // It ends by itself when the line goes dead.
+        let _ = self.link.send("quit", "");
+        crate::children::collect_later(self.process);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// The arguments that tell a player where to draw.
@@ -74,6 +83,8 @@ struct State {
     /// Where in the file to take up, in seconds.
     position: Option<String>,
     player: Option<Player>,
+    /// The one before, whose picture stays until this one has drawn.
+    leaving: Option<Player>,
     /// When the picture appeared.
     shown: Option<Instant>,
     /// When it was last paused.
@@ -134,6 +145,10 @@ impl Mpv {
         let mut state = self.0.borrow_mut();
         match (name, args) {
             ("loadfile", [path]) => {
+                // libmpv stays large once it is there. The light player may do for this one.
+                if state.shown.is_some() && find(&state.facts, "current-vo") != Some("light") && find(&state.wanted, LIGHT) != Some("no") && light::may_play(path) {
+                    state.step_aside();
+                }
                 (state.file, state.position, state.shown, state.outdated, state.retry) = (Some((*path).to_string()), None, None, true, None);
                 state.facts.clear();
                 // One that is getting ready to end may be past listening.
@@ -195,6 +210,7 @@ impl Mpv {
                     ("shown", _) => {
                         state.shown = Some(Instant::now());
                         state.outdated = false;
+                        state.dismiss();
                         news.push(News::Shown);
                     }
                     ("still", Some(file)) => news.push(News::Still(rest, file)),
@@ -290,12 +306,25 @@ impl State {
 
     /// Ends the player, if there is one.
     fn end(&mut self) {
+        self.dismiss();
         let Some(player) = self.player.take() else { return };
         PID.store(0, Ordering::Relaxed);
         self.shown = None;
-        // It ends by itself when the line goes dead.
-        let _ = player.link.send("quit", "");
-        crate::children::collect_later(player.process);
+        player.end();
+    }
+
+    /// Makes room for another player. This one goes on until that has drawn.
+    fn step_aside(&mut self) {
+        self.dismiss();
+        self.leaving = self.player.take();
+        self.shown = None;
+    }
+
+    /// Ends the player that stepped aside.
+    fn dismiss(&mut self) {
+        if let Some(player) = self.leaving.take() {
+            player.end();
+        }
     }
 
     /// The player ended without being told to.
@@ -307,6 +336,13 @@ impl State {
         let _ = player.process.kill();
         let status = player.process.wait().map(|status| status.to_string()).unwrap_or_default();
         log::warn(&format!("the player ended by itself after {} s ({status}); starting it again", player.started.elapsed().as_secs()));
+        let light = find(&self.facts, "current-vo").is_none_or(|output| output == "light");
+        if light && find(&self.wanted, LIGHT) != Some("no") {
+            // A graphics driver may have brought it down: libmpv from now on, and at once.
+            put(&mut self.wanted, LIGHT, "no");
+            self.retry = None;
+            return;
+        }
         if player.started.elapsed() >= HEALTHY {
             self.retry = None;
         } else {

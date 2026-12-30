@@ -24,7 +24,7 @@ Open the app, import an MP4 (or download one from the built-in online library), 
 
 - **Library:** import MP4, WebM, MKV, MOV, GIF and still images; collections you make yourself plus automatic ones (by topic, source, favorites and tags); favorites, tags and sorting; duplicate imports are recognised.
 - **Sharing:** send one wallpaper, a selection, a collection or your whole library to a friend as a short share code or a `.paperloomshare` file; they import it, see a preview, pick what they want and the wallpapers download from the same sites into a collection of their choice. Nothing from your computer is sent, only where each wallpaper comes from. Select several wallpapers with the **Select** button; open a share file by double-clicking it, dropping it on the window or choosing **Import a share**.
-- **Cheap to run:** imports are re-encoded in a low-priority background step only when that makes them cheaper to play (formats a graphics card can't decode, more pixels than your screen, more than 30 fps). Hardware decoding, a small decode cache, no audio decoding while muted, and a guard that lowers quality by itself if a wallpaper keeps the CPU busy.
+- **Cheap to run:** imports are re-encoded in a low-priority background step only when that makes them cheaper to play (formats a graphics card can't decode, more pixels than your screen, more than 30 fps). Hardware decoding, a small decode cache, no audio decoding while muted, and a guard that lowers quality by itself if a wallpaper keeps the CPU busy. On Linux an H.264 wallpaper plays straight on the graphics card, in about 20 MB of memory with Intel graphics, and in about 2 MB while it is paused, covered or a still picture.
 - **Online:** searches several sources at once, hides wallpapers you already have, opens a detail pop-up with a streaming preview, and takes pasted links.
 - **Rotation and schedule:** change the wallpaper on an interval or by a weekly schedule, even with the window closed.
 - **Pauses by itself:** fullscreen app, locked screen, low battery, any time on battery, covered desktop, chosen apps, or no input for a while.
@@ -194,7 +194,7 @@ The GUI starts `paperloom-engine` itself the first time you set a wallpaper. To 
 cargo run -p paperloom-engine -- /path/to/loop.mp4   # Ctrl+C to stop
 ```
 
-On Linux the engine loads the system's libmpv while a wallpaper plays. On Windows and macOS it links it through the `libmpv2` crate, not the plain `libmpv` crate; AGENTS.md explains why. Packages:
+On Linux the engine plays H.264 wallpapers itself through VA-API, and loads the system's libmpv for everything else. On Windows and macOS it links it through the `libmpv2` crate, not the plain `libmpv` crate; AGENTS.md explains why. Packages:
 
 ```
 cargo install cargo-deb cargo-generate-rpm

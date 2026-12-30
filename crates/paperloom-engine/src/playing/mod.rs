@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use paperloom_common::{log, ScreenTarget};
 
+use crate::light::LIGHT;
 use crate::libmpv::{Error as MpvError, Event, Mpv};
 use crate::link::Link;
 
+pub mod screens;
 pub mod wayland;
 pub mod x11;
 
@@ -77,11 +79,66 @@ pub struct Talk {
     /// mpv has started playing (or showing) the file.
     begun: bool,
     drawn: bool,
+    /// Every setting so far, for libmpv should it take over (`light`).
+    options: Vec<(String, String)>,
+}
+
+/// What the light player says and hears.
+impl Talk {
+    /// The next order, whatever it is.
+    pub fn next(&mut self) -> Option<(String, String)> {
+        self.listen();
+        self.orders.pop_front()
+    }
+
+    pub fn over(&self) -> bool {
+        self.over
+    }
+
+    pub fn keep_option(&mut self, order: &str) {
+        let (name, value) = order.split_once(' ').unwrap_or((order, ""));
+        match self.options.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) => *known = value.into(),
+            None => self.options.push((name.into(), value.into())),
+        }
+    }
+
+    pub fn option(&self, name: &str) -> Option<&str> {
+        self.options.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str())
+    }
+
+    pub fn keep_position(&mut self, from: &str) {
+        self.from = Some(from.into());
+    }
+
+    pub fn position(&mut self) -> f64 {
+        self.from.take().and_then(|from| from.parse().ok()).unwrap_or(0.0)
+    }
+
+    /// Puts everything back in the queue for libmpv to start with.
+    pub fn queue_again(&mut self, path: &str, from: f64) {
+        self.orders.push_front(("load".into(), path.into()));
+        if from > 0.0 {
+            self.orders.push_front(("from".into(), from.to_string()));
+        }
+        for (name, value) in self.options.drain(..).rev() {
+            self.orders.push_front(("set".into(), format!("{name} {value}")));
+        }
+    }
+
+    pub fn say_shown(&self) {
+        let _ = self.link.send("shown", "");
+        crate::heap::trim();
+    }
+
+    pub fn say_rested(&self, position: Option<f64>) {
+        let _ = self.link.send("rested", &position.map(|position| position.to_string()).unwrap_or_default());
+    }
 }
 
 impl Talk {
     fn new(link: Link) -> Self {
-        Self { link: std::rc::Rc::new(link), orders: VecDeque::new(), over: false, from: None, unseen: false, begun: false, drawn: false }
+        Self { link: std::rc::Rc::new(link), orders: VecDeque::new(), over: false, from: None, unseen: false, begun: false, drawn: false, options: Vec::new() }
     }
 
     pub fn fd(&self) -> RawFd {
@@ -128,6 +185,9 @@ impl Talk {
                     if name == SCREENS {
                         return Some(Order::Screens(parse_target(value)));
                     }
+                    if name == LIGHT {
+                        continue;
+                    }
                     if let Err(err) = mpv.set_property(name, value) {
                         log::debug(&format!("mpv option {name} skipped: {err}"));
                     }
@@ -155,7 +215,7 @@ impl Talk {
         None
     }
 
-    fn fact(&self, name: &str, value: &str) {
+    pub fn fact(&self, name: &str, value: &str) {
         let _ = self.link.send("fact", &format!("{name} {value}"));
     }
 
@@ -235,7 +295,7 @@ pub fn target_name(target: ScreenTarget) -> &'static str {
     }
 }
 
-fn parse_target(name: &str) -> ScreenTarget {
+pub fn parse_target(name: &str) -> ScreenTarget {
     [ScreenTarget::Primary, ScreenTarget::Secondary].into_iter().find(|target| target_name(*target) == name).unwrap_or_default()
 }
 
