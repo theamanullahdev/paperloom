@@ -3,13 +3,8 @@
 //! glibc gives every busy thread its own memory arena and keeps freed pages
 //! in them. A player with a dozen threads ends up holding tens of megabytes
 //! it is not using. Two arenas are plenty here, and handing freed pages back
-//! once a minute costs a few microseconds. Playback is not touched.
-
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-const EVERY: Duration = Duration::from_secs(60);
-static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+//! once a file has been opened (which is when most of it is left over) costs
+//! a few microseconds. Playback is not touched.
 
 /// At start-up, before the player makes its threads.
 pub fn limit_arenas() {
@@ -20,13 +15,9 @@ pub fn limit_arenas() {
     }
 }
 
-/// On the engine tick: gives unused heap pages back, at most once a minute.
-pub fn trim_now_and_then() {
-    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if last.is_some_and(|at| at.elapsed() < EVERY) {
-        return;
-    }
-    *last = Some(Instant::now());
+/// Gives unused heap pages back.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only returns free pages to the system.
     unsafe {

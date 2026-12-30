@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use libmpv2::Mpv;
+use crate::mpv::Local as Mpv;
 
 pub fn line(kind: &str, text: impl AsRef<str>) {
     let mut out = std::io::stdout().lock();

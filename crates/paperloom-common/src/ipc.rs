@@ -80,6 +80,12 @@ impl Listener {
         imp::Listener::bind().map(Self)
     }
 
+    /// What to wait on for the next command.
+    #[cfg(unix)]
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        self.0.fd()
+    }
+
     /// The next command, if a client connected since the last call.
     /// A connection that sent garbage yields `Ok(None)` (and is logged),
     /// not an error: one bad client mustn't take the daemon down.
@@ -142,6 +148,10 @@ mod imp {
             let listener = UnixListener::bind(path)?;
             listener.set_nonblocking(true)?;
             Ok(Self(listener))
+        }
+
+        pub fn fd(&self) -> std::os::fd::RawFd {
+            std::os::fd::AsRawFd::as_raw_fd(&self.0)
         }
 
         pub fn accept_line(&mut self) -> io::Result<Option<String>> {

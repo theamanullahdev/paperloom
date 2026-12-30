@@ -1,194 +1,248 @@
-//! X11 desktop-layer window + libmpv embedding.
+//! The X11 desktop: the window the wallpaper is in, where it belongs, and
+//! what the window manager says about other windows.
 //!
 //! The technique (same idea as `xwinwrap`): create a plain top-level window
 //! covering the whole screen, tag it `_NET_WM_WINDOW_TYPE_DESKTOP` so a
 //! compliant window manager (Muffin/Mutter, which Cinnamon is built on)
 //! stacks it below every normal window and leaves it undecorated and
-//! unfocused, then hand its X11 window ID to libmpv via `wid` so mpv renders
-//! directly into it.
+//! unfocused, then hand its X11 window ID to the player, which draws in it.
 //!
-//! This process stays running as a daemon: after setting up the window and
-//! an initial file (the CLI path, or the last wallpaper), it listens on the IPC
-//! socket (see `paperloom_common::ipc`) for `paperloom-gui` to tell it what
-//! to play next.
+//! The window outlives the player. While the wallpaper is paused, or is a
+//! still picture, the window's *background* is that picture: the X server
+//! puts it up by itself, so no player needs to be there.
+//!
+//! Nothing is asked for on a timer. The X server reports a change of the
+//! screen, the window manager's list of windows, and any window that moves,
+//! opens or closes; only then are the pause triggers looked at again.
 
 use std::error::Error;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
-use libmpv2::Mpv;
-use paperloom_common::ipc::Listener;
-use paperloom_common::{log, ScreenTarget};
+use paperloom_common::{log, ScreenTarget, Settings};
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Screen, StackMode,
-    Window, WindowClass,
+    Atom, AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Pixmap, PropMode, Screen,
+    StackMode, SubwindowMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::host::{Desktop, Heard};
+use crate::idle_x11::IdleAlarm;
 use crate::pause::PauseDetector;
 use crate::picture::{self, Verdict, Watch, MAX_REBUILDS};
-use crate::player::{self, Flow};
+use crate::player;
+use crate::remote::Mpv;
 
-const TICK: Duration = Duration::from_millis(200);
+/// How often the picture is looked at until it has been seen.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// Another desktop window that keeps going below ours is answered this often.
+const LOWER_EVERY: Duration = Duration::from_secs(2);
 
-/// An mpv that draws inside `window` and nowhere else. Left to itself, one
-/// that finds no working OpenGL goes on to outputs that do harm here:
-///
-/// - SDL opens a window of its own.
-/// - The one that drives the graphics card without X (DRM) closes file
-///   descriptor 0 as it gives up. By then that can be the video, or the X
-///   connection of the next mpv, whose loss ends the process. Without a card
-///   to open it gives up sooner and closes nothing.
-///
-/// Naming the OpenGL route instead (`gpu-context`) would make mpv accept
-/// software OpenGL, at many times the processor use of plain X11 output.
-pub fn new_player(window: Window) -> Result<Mpv, libmpv2::Error> {
-    Mpv::with_initializer(|init| {
-        init.set_property("wid", i64::from(window))?;
-        let _ = init.set_property("drm-device", "none"); // absent when mpv is built without DRM
-        init.set_property("vo", "gpu,gpu-next,vdpau,xv,vaapi,x11")
-    })
+pub struct X11 {
+    conn: RustConnection,
+    screen: Screen,
+    window: Window,
+    placement: Placement,
+    detector: PauseDetector,
+    idle: IdleAlarm,
+    hotkeys: crate::hotkeys_x11::Hotkeys,
+    watch: Watch,
+    look_at: Option<Instant>,
+    lowered: Option<Instant>,
+    /// The picture that stands in for the player, and the wallpaper's place it was taken for.
+    kept: Option<(Pixmap, Area)>,
+    plays: u32,
 }
 
-pub fn run(initial_path: Option<&str>) -> Result<(), Box<dyn Error>> {
-    player::validate_cli_path(initial_path)?;
+impl X11 {
+    pub fn open() -> Result<(Self, Mpv), Box<dyn Error>> {
+        let (conn, screen_num) = x11rb::connect(None)?;
+        let screen = conn.setup().roots[screen_num].clone();
+        let root = screen.root;
+        // Before the size is read, so that no change after it can be missed.
+        let events = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(events))?.check()?;
+        let _ = conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE);
 
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let screen = conn.setup().roots[screen_num].clone();
-    let root = screen.root;
-    // Before the size is read, so that no change after it can be missed.
-    conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY))?.check()?;
-
-    let mut placement = Placement::new(&conn, &screen, paperloom_common::load().screen_target);
-    log::info(&format!("screen: {}", placement.describe()));
-    let (mut window, mut mpv) = build(&conn, &screen, placement.area, player::configure_wallpaper)?;
-
-    if let Some(path) = player::startup_wallpaper(initial_path) {
-        player::play(&mpv, &path);
+        let placement = Placement::new(&conn, &screen, paperloom_common::load().screen_target);
+        log::info(&format!("screen: {}", placement.describe()));
+        let window = create_window(&conn, &screen, placement.area)?;
+        let detector = PauseDetector::new(&conn, root)?;
+        let idle = IdleAlarm::new(&conn);
+        let mpv = Mpv::new(place(window));
+        let hotkeys = crate::hotkeys_x11::Hotkeys::new(root);
+        let desktop = Self { conn, screen, window, placement, detector, idle, hotkeys, watch: Watch::new(), look_at: None, lowered: None, kept: None, plays: player::plays() };
+        Ok((desktop, mpv))
     }
 
-    let mut listener = Listener::bind()?;
-
-    let pause_detector = PauseDetector::new(&conn, root)?;
-    let mut hotkeys = crate::hotkeys_x11::Hotkeys::new(root);
-    let mut watch = Watch::new();
-    let mut plays = player::plays();
-    // Pause triggers are checked every 10 ticks (~2s at the 200ms tick
-    // below), not every tick: two of the four checks shell out to
-    // `gdbus`/`upower`, and none of lock/battery/fullscreen state changes
-    // fast enough to need checking faster than that.
-    let mut tick: u32 = 0;
-
-    loop {
-        let mut screen_changed = false;
-        while let Some(event) = conn.poll_for_event()? {
-            if let Event::ConfigureNotify(change) = &event {
-                screen_changed |= change.window == root;
-            }
-            if let Some(shortcut) = hotkeys.event(&event) {
-                player::shortcut(&mpv, shortcut);
-            }
+    /// The black-picture check, while it is still needed.
+    fn look(&mut self, mpv: &Mpv) {
+        // Giving up was about one clip, which may really be black.
+        if self.watch.gave_up() && self.plays != player::plays() {
+            self.watch = Watch::new();
         }
-        if screen_changed && placement.follow(&conn, root, window, paperloom_common::load().screen_target) {
-            watch = Watch::new();
+        self.plays = player::plays();
+        // Not while paused: what covers the wallpaper then may be all there is to read.
+        if !self.watch.looking() || player::paused() || !player::showing(mpv) {
+            self.look_at = None;
+            return;
         }
-
-        if player::poll_ipc(&mut listener, &mpv) == Flow::Quit {
-            return Ok(());
+        let now = Instant::now();
+        if *self.look_at.get_or_insert(now + LOOK_EVERY) > now {
+            return;
         }
-
-        tick += 1;
-        if tick.is_multiple_of(10) {
-            let settings = paperloom_common::load();
-            player::periodic(&settings, &mpv);
-            // The "which screen" setting changed, a monitor was plugged in or
-            // out, or something else moved the window.
-            if placement.follow(&conn, root, window, settings.screen_target) {
-                watch = Watch::new();
-            }
-            hotkeys.sync(&conn, &settings.hotkey_next, &settings.hotkey_pause);
-            let (width, height) = placement.screen;
-            player::set_auto_pause(&mpv, pause_detector.pause_reason(&conn, width, height, window, &settings));
-
-            // Giving up was about one clip, which may really be black.
-            if watch.gave_up() && plays != player::plays() {
-                watch = Watch::new();
-            }
-            plays = player::plays();
-            // Not while paused: what covers the wallpaper then may be all
-            // there is to read.
-            if watch.looking() && !player::paused() && player::showing(&mpv) {
-                match watch.judge(picture::look(&conn, window, placement.screen)) {
-                    Verdict::KeepLooking => {}
-                    Verdict::Seen => log::info(&format!("picture is on screen ({})", player::output(&mpv))),
-                    Verdict::GiveUp => log::error(&format!("wallpaper is still black after {MAX_REBUILDS} rebuilds; leaving it ({})", player::output(&mpv))),
-                    Verdict::Rebuild(attempt) => {
-                        log::warn(&format!("wallpaper is black ({}): new window and player, try {attempt} of {MAX_REBUILDS}", player::output(&mpv)));
-                        let current = mpv.get_property::<String>("path").ok();
-                        drop(mpv);
-                        let _ = conn.destroy_window(window);
-                        let Some(made) = rebuild(&conn, &screen, placement.area, &mut listener, current) else { return Ok(()) };
-                        (window, mpv) = made;
+        self.look_at = Some(now + LOOK_EVERY);
+        match self.watch.judge(picture::look(&self.conn, self.window, self.placement.screen)) {
+            Verdict::KeepLooking => return,
+            Verdict::Seen => log::info(&format!("picture is on screen ({})", player::output(mpv))),
+            Verdict::GiveUp => log::error(&format!("wallpaper is still black after {MAX_REBUILDS} rebuilds; leaving it ({})", player::output(mpv))),
+            Verdict::Rebuild(attempt) => {
+                log::warn(&format!("wallpaper is black ({}): new window and player, try {attempt} of {MAX_REBUILDS}", player::output(mpv)));
+                match create_window(&self.conn, &self.screen, self.placement.area) {
+                    Ok(window) => {
+                        let _ = self.conn.destroy_window(std::mem::replace(&mut self.window, window));
+                        mpv.move_to(place(window));
                     }
+                    Err(err) => log::error(&format!("couldn't make the wallpaper window again: {err}")),
                 }
             }
-
-            // Nemo's desktop-icons window is also tagged `_NET_WM_WINDOW_TYPE_DESKTOP`,
-            // and EWMH doesn't define a stacking order *within* that type — so on some
-            // session restarts Nemo (re)creates or restacks its icon window above ours,
-            // leaving icons buried under the video. Re-asserting "below everything" on
-            // the same low-frequency tick as the pause check keeps this corrected
-            // without adding a dedicated poll loop.
-            if let Err(err) = lower_below_everything(&conn, window) {
-                eprintln!("paperloom-engine: failed to re-lower desktop window: {err}");
-            }
         }
+        if !self.watch.looking() {
+            self.look_at = None;
+        }
+    }
 
-        std::thread::sleep(TICK);
+    /// Nemo's desktop-icons window is also tagged `_NET_WM_WINDOW_TYPE_DESKTOP`,
+    /// and EWMH doesn't define a stacking order *within* that type — so on some
+    /// session restarts Nemo (re)creates or restacks its icon window below ours,
+    /// leaving icons buried under the video. Ours goes back to the bottom
+    /// whenever the window manager's list says something is below it.
+    fn stay_lowest(&mut self) {
+        if self.detector.lowest() == Some(self.window) || self.lowered.is_some_and(|at| at.elapsed() < LOWER_EVERY) {
+            return;
+        }
+        self.lowered = Some(Instant::now());
+        if let Err(err) = lower_below_everything(&self.conn, self.window) {
+            log::warn(&format!("failed to lower the wallpaper window: {err}"));
+        }
+    }
+
+    /// Copies what the window and the player's window in it show to a new
+    /// picture on the X server. Nothing passes through this process.
+    fn snapshot(&self) -> Result<Pixmap, Box<dyn Error>> {
+        let (_, _, width, height) = self.placement.area;
+        let picture = self.conn.generate_id()?;
+        self.conn.create_pixmap(self.screen.root_depth, picture, self.window, width, height)?;
+        let gc = self.conn.generate_id()?;
+        self.conn.create_gc(gc, picture, &CreateGCAux::new().graphics_exposures(0))?;
+        self.conn.change_gc(gc, &ChangeGCAux::new().subwindow_mode(SubwindowMode::INCLUDE_INFERIORS))?;
+        let copied = self.conn.copy_area(self.window, picture, gc, 0, 0, 0, 0, width, height)?.check();
+        self.conn.free_gc(gc)?;
+        if let Err(err) = copied {
+            self.conn.free_pixmap(picture)?;
+            return Err(err.into());
+        }
+        Ok(picture)
+    }
+
+    /// Without a compositor a window that is covered has no picture of its own to copy.
+    fn composited(&self) -> bool {
+        let number = self.conn.setup().roots.iter().position(|screen| screen.root == self.screen.root).unwrap_or(0);
+        let owner = || Some(self.conn.get_selection_owner(self.conn.intern_atom(false, format!("_NET_WM_CM_S{number}").as_bytes()).ok()?.reply().ok()?.atom).ok()?.reply().ok()?.owner);
+        owner().is_some_and(|owner| owner != x11rb::NONE)
+    }
+
+    fn drop_kept(&mut self) {
+        if let Some((picture, _)) = self.kept.take() {
+            let _ = self.conn.change_window_attributes(self.window, &ChangeWindowAttributesAux::new().background_pixel(self.screen.black_pixel));
+            let _ = self.conn.free_pixmap(picture);
+            let _ = self.conn.flush();
+        }
     }
 }
 
-/// The desktop window and an mpv drawing into it. `configure` is what the
-/// player module does to a new mpv.
-fn build(conn: &impl Connection, screen: &Screen, area: Area, configure: fn(&Mpv) -> Result<(), Box<dyn Error>>) -> Result<(Window, Mpv), Box<dyn Error>> {
-    let window = create_window(conn, screen, area)?;
-    let made = new_player(window).map_err(Box::<dyn Error>::from).and_then(|mpv| {
-        configure(&mpv)?;
-        Ok(mpv)
-    });
-    if made.is_err() {
-        let _ = conn.destroy_window(window);
-        let _ = conn.flush();
-    }
-    Ok((window, made?))
+/// How a player is told to draw in `window`.
+fn place(window: Window) -> Vec<String> {
+    vec!["x11".into(), window.to_string()]
 }
 
-/// Makes the window and the player again and shows `current` in them, trying
-/// until it works. Still answers the app meanwhile; `None` means it was told
-/// to end.
-fn rebuild(conn: &impl Connection, screen: &Screen, area: Area, listener: &mut Listener, current: Option<String>) -> Option<(Window, Mpv)> {
-    const RETRY: Duration = Duration::from_secs(3);
-    let mut next: Option<String> = None;
-    loop {
-        match build(conn, screen, area, player::configure_replacement) {
-            Ok((window, mpv)) => {
-                match (next, current) {
-                    (Some(path), _) => player::play(&mpv, &path),
-                    (None, Some(path)) => player::replay(&mpv, &path),
-                    (None, None) => {}
+impl Desktop for X11 {
+    fn fd(&self) -> Option<RawFd> {
+        Some(self.conn.stream().as_raw_fd())
+    }
+
+    fn dispatch(&mut self, _mpv: &Mpv, _settings: &Settings) -> Result<Heard, Box<dyn Error>> {
+        let mut heard = Heard::default();
+        while let Some(event) = self.conn.poll_for_event()? {
+            match &event {
+                Event::ConfigureNotify(change) if change.window == self.screen.root => heard.changed = true,
+                Event::RandrScreenChangeNotify(_) | Event::SyncAlarmNotify(_) => heard.changed = true,
+                Event::PropertyNotify(change) => heard.changing |= self.detector.cares_about(change.atom),
+                Event::ConfigureNotify(_) | Event::MapNotify(_) | Event::UnmapNotify(_) => heard.changing = true,
+                Event::KeyPress(_) => heard.shortcuts.extend(self.hotkeys.event(&event)),
+                _ => {}
+            }
+        }
+        Ok(heard)
+    }
+
+    fn check(&mut self, mpv: &Mpv, settings: &Settings) -> Option<String> {
+        // The "which screen" setting changed, a monitor was plugged in or out,
+        // or something else moved the window.
+        if self.placement.follow(&self.conn, self.screen.root, self.window, settings.screen_target) {
+            self.watch = Watch::new();
+        }
+        if self.kept.is_some_and(|(_, area)| area != self.placement.area) {
+            mpv.redraw();
+        }
+        self.hotkeys.sync(&self.conn, &settings.hotkey_next, &settings.hotkey_pause);
+        self.idle.set(&self.conn, settings.pause_when_idle_minutes);
+        let (width, height) = self.placement.screen;
+        let reason = self.detector.pause_reason(&self.conn, width, height, self.window, settings);
+        self.stay_lowest();
+        reason
+    }
+
+    fn watch(&mut self, mpv: &Mpv) -> Option<Instant> {
+        self.look(mpv);
+        self.look_at
+    }
+
+    fn can_keep(&self) -> bool {
+        !self.watch.looking() || player::paused()
+    }
+
+    fn keep(&mut self, _stills: Vec<(String, OwnedFd)>) -> bool {
+        if !self.composited() && self.detector.covered() {
+            return false;
+        }
+        match self.snapshot() {
+            Ok(picture) => {
+                let _ = self.conn.change_window_attributes(self.window, &ChangeWindowAttributesAux::new().background_pixmap(picture));
+                if let Some((old, _)) = self.kept.replace((picture, self.placement.area)) {
+                    let _ = self.conn.free_pixmap(old);
                 }
-                return Some((window, mpv));
+                self.conn.flush().is_ok()
             }
-            Err(err) => log::error(&format!("couldn't make the wallpaper window again: {err}")),
-        }
-        let failed = Instant::now();
-        while failed.elapsed() < RETRY {
-            if player::poll_ipc_without_player(listener, &mut next) == Flow::Quit {
-                return None;
+            Err(err) => {
+                log::warn(&format!("couldn't keep the picture without a player: {err}"));
+                false
             }
-            std::thread::sleep(TICK);
         }
+    }
+
+    fn shown(&mut self, _mpv: &Mpv) {
+        self.drop_kept();
+    }
+
+    fn close(&mut self) {
+        self.drop_kept();
+        let _ = self.conn.destroy_window(self.window);
+        let _ = self.conn.flush();
     }
 }
 
@@ -315,7 +369,7 @@ fn mark_as_desktop_window(conn: &impl Connection, window: u32) -> Result<(), Box
     // `_NET_WM_DESKTOP = 0xFFFFFFFF` is EWMH's "all desktops"; STICKY says
     // the same through the state list, and the SKIP_* states keep the
     // window out of the taskbar, Alt+Tab and pagers.
-    let atom = |name: &[u8]| -> Result<u32, Box<dyn Error>> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+    let atom = |name: &[u8]| -> Result<Atom, Box<dyn Error>> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
     conn.change_property32(PropMode::REPLACE, window, atom(b"_NET_WM_DESKTOP")?, AtomEnum::CARDINAL, &[0xFFFF_FFFF])?;
     conn.change_property32(
         PropMode::REPLACE,

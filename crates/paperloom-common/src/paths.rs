@@ -48,7 +48,18 @@ pub fn dev_file() -> PathBuf {
 
 /// The engine's recent CPU/memory readings (see `usage_history.rs`).
 pub fn usage_history_file() -> PathBuf {
-    project_dirs().data_dir().join("engine-usage.txt")
+    runtime_dir().unwrap_or_else(|| project_dirs().data_dir().to_path_buf()).join("engine-usage.txt")
+}
+
+/// A folder in memory, emptied at logout, for what is written often and
+/// needn't last. Only Linux has one. Inside Flatpak each instance of the app
+/// has its own; the one named after the app is shared between them.
+pub fn runtime_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)?;
+    Some(match std::env::var("FLATPAK_ID") {
+        Ok(app) => dir.join("app").join(app),
+        Err(_) => dir.join("paperloom"),
+    })
 }
 
 /// Installed widget looks (one folder each, with `skin.toml` and its fonts and images).

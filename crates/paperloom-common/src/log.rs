@@ -18,6 +18,7 @@ static NAME: Mutex<Option<&'static str>> = Mutex::new(None);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 /// Names this process's log (`gui`, `engine`) and installs the panic hook.
+/// The engine notes its start itself: its player shares the log.
 pub fn init(name: &'static str) {
     *NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(name);
     set_verbose(crate::dev::DevSwitches::active().verbose_log);
@@ -28,7 +29,9 @@ pub fn init(name: &'static str) {
         error(&format!("panic: {info}"));
         previous(info);
     }));
-    info(&format!("{name} {} started", env!("CARGO_PKG_VERSION")));
+    if name != "engine" {
+        info(&format!("{name} {} started", env!("CARGO_PKG_VERSION")));
+    }
 }
 
 pub fn set_verbose(on: bool) {

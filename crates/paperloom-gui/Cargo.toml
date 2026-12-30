@@ -42,7 +42,8 @@ license-file = ["../../LICENSE"]
 # "$auto": cargo-deb inspects the actual compiled binaries via ldd and adds
 # whatever shared libraries they really link against (libmpv2, libc, etc.)
 # — don't hand-maintain that list, it'll drift from reality.
-depends = "$auto"
+# libmpv is loaded while running, not linked, so it is named here.
+depends = "$auto, libmpv2"
 # Hover previews in the library are extracted with ffmpeg; without it the
 # gallery falls back to plain tiles.
 recommends = "ffmpeg"

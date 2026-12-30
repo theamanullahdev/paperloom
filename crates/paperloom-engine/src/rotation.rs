@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use libmpv2::Mpv;
+use crate::mpv::Mpv;
 use paperloom_common::rotation::{local_now, Rotation};
 use paperloom_common::{EngineState, Library};
 
@@ -21,7 +21,7 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Applies the rotation if a change is due.
-pub fn tick(mpv: &Mpv) {
+pub fn tick(mpv: &Mpv) -> Option<Instant> {
     let mut slot = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let state = slot.get_or_insert_with(|| State { collection: None, changed: Instant::now(), file_time: None, rotation: Rotation::default() });
 
@@ -31,20 +31,26 @@ pub fn tick(mpv: &Mpv) {
         state.rotation = Rotation::load();
     }
 
+    // A schedule counts in minutes of the day; look again as the next one begins.
+    let schedule = state.rotation.rules.iter().any(|rule| rule.enabled).then(|| Instant::now() + Duration::from_secs(60 - paperloom_common::log::now_unix() % 60));
     let Some(wanted) = state.rotation.wanted(local_now()) else {
         state.collection = None;
-        return;
+        return schedule;
     };
     let switched = state.collection != Some(wanted);
     let interval = Duration::from_secs(u64::from(state.rotation.interval_minutes) * 60);
     let due = switched || (state.rotation.interval_minutes > 0 && state.changed.elapsed() >= interval);
+    let next = |changed: Instant| (state.rotation.interval_minutes > 0).then(|| changed + interval).into_iter().chain(schedule).min();
     if !due {
-        return;
+        return next(state.changed);
     }
+    let now = Instant::now();
+    let next = next(now);
     state.collection = Some(wanted);
-    state.changed = Instant::now();
+    state.changed = now;
     // Turning a collection on keeps the current wallpaper if it already belongs to it.
     change(mpv, wanted, state.rotation.shuffle, switched);
+    next
 }
 
 /// The IPC `Next`: moves on right now.

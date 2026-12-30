@@ -194,7 +194,7 @@ The GUI starts `paperloom-engine` itself the first time you set a wallpaper. To 
 cargo run -p paperloom-engine -- /path/to/loop.mp4   # Ctrl+C to stop
 ```
 
-The engine links the system's mpv client library through the `libmpv2` crate. It's not the plain `libmpv` crate; AGENTS.md explains why. Packages:
+On Linux the engine loads the system's libmpv while a wallpaper plays. On Windows and macOS it links it through the `libmpv2` crate, not the plain `libmpv` crate; AGENTS.md explains why. Packages:
 
 ```
 cargo install cargo-deb cargo-generate-rpm

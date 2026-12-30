@@ -13,7 +13,7 @@
 
 use std::sync::Mutex;
 
-use libmpv2::Mpv;
+use crate::mpv::Mpv;
 use paperloom_common::ipc::{self, Command};
 use paperloom_common::{EngineState, Settings, TraySize, TrayStyle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};

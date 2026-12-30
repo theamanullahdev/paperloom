@@ -119,6 +119,11 @@ fn extract_frame(video: &str) -> Option<PathBuf> {
     let stem = Path::new(video).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "wallpaper".into());
     let safe: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let frame = dir.join(format!("{safe}.jpg"));
+    // Made at an earlier start, and the video hasn't changed since.
+    let time = |path: &Path| path.metadata().ok().filter(|meta| meta.len() > 0).and_then(|meta| meta.modified().ok());
+    if time(&frame).zip(time(Path::new(video))).is_some_and(|(frame, video)| frame > video) {
+        return Some(frame);
+    }
 
     // 1s in skips a black fade-in; a clip shorter than that gets its first frame.
     for seek in ["1", "0"] {

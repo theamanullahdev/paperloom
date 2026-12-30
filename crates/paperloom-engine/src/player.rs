@@ -8,7 +8,7 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use libmpv2::Mpv;
+use crate::mpv::Mpv;
 use paperloom_common::ipc::{Command, Listener};
 use paperloom_common::EngineState;
 
@@ -100,15 +100,6 @@ pub fn configure_wallpaper(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
     configure_player(mpv)
 }
 
-/// The same for a player that takes over from one that broke: whatever was
-/// paused stays paused.
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn configure_replacement(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
-    configure_player(mpv)?;
-    apply_pause(mpv);
-    Ok(())
-}
-
 fn configure_player(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
     mpv.set_property("loop-file", "inf".to_string())?;
     let _ = mpv.set_property("osc", false); // absent when mpv is built without Lua (the Flatpak)
@@ -146,7 +137,7 @@ pub fn play(mpv: &Mpv, path: &str) {
     }
     paperloom_common::log::info(&format!("playing {path}"));
     PLAYS.fetch_add(1, Ordering::Relaxed);
-    crate::perf_guard::reset();
+    crate::perf_guard::reset(mpv);
     crate::lock_screen::on_play(path);
     remember(Some(path));
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -154,19 +145,7 @@ pub fn play(mpv: &Mpv, path: &str) {
         if paperloom_common::load().screen_target == paperloom_common::ScreenTarget::All {
             crate::desktop_background::show_frame_of_in_background(path);
         }
-        crate::tray::set_wallpaper(path);
     }
-}
-
-/// Shows `path` in a player that takes over from one that broke. It is the
-/// wallpaper already, so there is nothing to remember and no still frame to
-/// make.
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn replay(mpv: &Mpv, path: &str) {
-    if let Err(err) = mpv.command("loadfile", &[path]) {
-        paperloom_common::log::error(&format!("couldn't play {path} again: {err}"));
-    }
-    crate::perf_guard::reset();
 }
 
 /// How many wallpapers have been started, to notice a new one.
@@ -190,7 +169,20 @@ pub fn output(mpv: &Mpv) -> String {
     format!("output {}, decoder {}", text("current-vo"), text("hwdec-current"))
 }
 
+/// The wallpaper's name, for the panel icon.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn wallpaper() -> Option<String> {
+    NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+static NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 fn remember(path: Option<&str>) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        *NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = path.and_then(|path| Path::new(path).file_stem()).map(|stem| stem.to_string_lossy().into_owned());
+    }
     // Load-modify-save: the state file also holds the saved desktop background.
     let mut state = EngineState::load();
     state.current_wallpaper = path.map(Into::into);
@@ -321,22 +313,23 @@ pub fn refresh_dev(settings: &paperloom_common::Settings) {
 }
 
 /// Housekeeping on the backends' ~2s tick (with freshly loaded settings):
-/// the developer switches, the tray icon, and the engine's own status.
+/// the developer switches, rotation, and the engine's own status.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
 pub fn periodic(settings: &paperloom_common::Settings, mpv: &Mpv) {
     refresh_dev(settings);
-    publish_status(mpv, settings.developer_mode);
     crate::rotation::tick(mpv);
-    crate::usage_history::tick();
     crate::lock_screen::tick(settings);
+    housekeeping(settings, mpv);
+}
+
+/// Publishes what the engine is doing and keeps an eye on what it costs.
+/// Only worth doing while a wallpaper plays.
+pub fn housekeeping(settings: &paperloom_common::Settings, mpv: &Mpv) {
+    publish_status(mpv, settings.developer_mode);
+    crate::usage_history::tick();
     let paused = AUTO_PAUSED.load(Ordering::Relaxed) || USER_PAUSED.load(Ordering::Relaxed);
     let hardware = mpv.get_property::<String>("hwdec-current").is_ok_and(|name| !name.is_empty() && name != "no");
     crate::perf_guard::tick(mpv, settings.performance_guard, paused, hardware);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut settings = settings.clone();
-        settings.show_tray_icon &= !dev().disable_tray;
-        crate::tray::sync(&settings);
-    }
 }
 
 /// The shortcut and feature status lines, each lock taken once and let go
@@ -389,10 +382,10 @@ fn publish_status(mpv: &Mpv, with_drops: bool) {
 /// The engine was asked to stop the wallpaper (as opposed to quit).
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// Did the engine end because the wallpaper was stopped?
+/// Did it end because the wallpaper was stopped? Asking resets it.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn stopped() -> bool {
-    STOPPED.load(Ordering::Relaxed)
+    STOPPED.swap(false, Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,8 +404,6 @@ pub fn user_paused() -> bool {
 pub fn set_user_pause(mpv: &Mpv, paused: bool) {
     USER_PAUSED.store(paused, Ordering::Relaxed);
     apply_pause(mpv);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    crate::tray::set_paused(paused);
 }
 
 /// A global shortcut fired (macOS has none yet).
@@ -480,32 +471,10 @@ fn stop() {
     crate::desktop_background::restore();
 }
 
-/// `poll_ipc` for the moments there is no player to talk to (it is still
-/// being made). The wallpaper asked for meanwhile ends up in `next`, for
-/// `play` once there is one.
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn poll_ipc_without_player(listener: &mut Listener, next: &mut Option<String>) -> Flow {
-    match listener.accept_command() {
-        Ok(Some(Command::Play(path))) if path.is_file() => *next = Some(path.to_string_lossy().into_owned()),
-        Ok(Some(Command::Stop)) => {
-            stop();
-            return Flow::Quit;
-        }
-        Ok(Some(Command::Quit)) => return Flow::Quit,
-        Ok(Some(command @ (Command::Pause | Command::Resume))) => {
-            let paused = command == Command::Pause;
-            USER_PAUSED.store(paused, Ordering::Relaxed);
-            crate::tray::set_paused(paused);
-        }
-        Ok(_) => {}
-        Err(err) => eprintln!("paperloom-engine: ipc error: {err}"),
-    }
-    Flow::Continue
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpv::Local as Mpv;
 
     /// Every tuning option must be one this libmpv accepts, or the tuning
     /// would silently do nothing.
@@ -532,6 +501,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod budget_tests {
     use super::*;
+    use crate::mpv::Local as Mpv;
 
     const LIMIT_MB: u64 = 140;
 
@@ -557,10 +527,12 @@ mod budget_tests {
             Ok(())
         })
         .expect("libmpv starts headless");
-        configure_wallpaper(&mpv).expect("configures");
+        for (name, value) in TUNING.iter().chain(&[("loop-file", "inf"), ("aid", "no")]) {
+            mpv.set_property(name, value.to_string()).expect("configures");
+        }
         mpv.command("loadfile", &[clip.to_str().unwrap()]).expect("loads");
         std::thread::sleep(std::time::Duration::from_secs(4));
-        crate::heap::trim_now_and_then();
+        crate::heap::trim();
         let private = paperloom_common::memory::private_bytes(std::process::id()).expect("private memory is readable") / 1_048_576;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(private <= LIMIT_MB, "engine used {private} MB of its own memory (budget {LIMIT_MB} MB)");

@@ -60,6 +60,10 @@ fn apply_in_background(path: PathBuf) {
 }
 
 fn apply(video: &Path) -> Result<String, String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase().contains("cinnamon") {
+        return Ok("ok (Cinnamon's lock screen shows the desktop background, which is a still of the wallpaper)".into());
+    }
     let frame = paperloom_common::state_file().with_file_name("lock-screen.jpg");
     let output = paperloom_common::process::command("ffmpeg")
         .args(["-y", "-ss", "1", "-i"])
@@ -107,9 +111,6 @@ fn set_image(image: &Path) -> Result<String, String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn set_image(image: &Path) -> Result<String, String> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
-    if desktop.contains("cinnamon") {
-        return Ok("ok (Cinnamon's lock screen shows the desktop background, which is a still of the wallpaper)".into());
-    }
     let schemas = std::process::Command::new("gsettings").arg("list-schemas").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     if schemas.lines().any(|line| line.trim() == "org.gnome.desktop.screensaver") {
         let uri = format!("file://{}", image.display());

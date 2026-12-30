@@ -128,7 +128,8 @@ fn own_processes<'a>(system: &'a sysinfo::System, program: &str) -> Vec<&'a sysi
         .values()
         .filter(|process| process.exe().is_some_and(|exe| same_program(exe, &mine)))
         .filter(|process| me.is_none() || process.user_id() == me)
-        .filter(|process| !process.cmd().iter().any(|arg| arg == "--preview"))
+        // A preview, or the engine's own player, which ends with the engine.
+        .filter(|process| !process.cmd().iter().any(|arg| arg == "--preview" || arg == "--player"))
         .filter(|process| process.pid().as_u32() != std::process::id())
         .collect()
 }

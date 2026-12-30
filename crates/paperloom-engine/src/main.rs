@@ -20,12 +20,27 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod backends;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod bus;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod children;
 mod heap;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod desktop_background;
 #[cfg(all(unix, not(target_os = "macos")))]
+mod files;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod host;
+#[cfg(all(unix, not(target_os = "macos")))]
 mod hotkeys_x11;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod idle_x11;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod libmpv;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod link;
 mod lock_screen;
+mod mpv;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod pause;
 mod perf_guard;
@@ -36,7 +51,13 @@ mod usage_history;
 mod selftest;
 mod player;
 #[cfg(all(unix, not(target_os = "macos")))]
-mod idle;
+mod playing;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod power;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod remote;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod session;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod tray;
 #[cfg(windows)]
@@ -49,16 +70,17 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     heap::limit_arenas();
     paperloom_common::log::init("engine");
-    player::refresh_dev(&paperloom_common::load());
     let mut args = env::args().skip(1);
     let mut first = args.next();
 
-    // `--idle`: what is left after a Stop, only the tray icon (see `idle.rs`).
+    // `--player …`: the process that plays the video, started by the engine
+    // itself (see `playing`).
     #[cfg(all(unix, not(target_os = "macos")))]
-    if first.as_deref() == Some("--idle") {
-        idle::run();
-        return ExitCode::SUCCESS;
+    if first.as_deref() == Some("--player") {
+        return playing::main(args);
     }
+    paperloom_common::log::info(&format!("engine {} started", env!("CARGO_PKG_VERSION")));
+    player::refresh_dev(&paperloom_common::load());
 
     // `--on-demand`: the app started the engine to play something it is
     // about to send. Without it (login autostart) an engine with no remembered
@@ -94,25 +116,44 @@ fn main() -> ExitCode {
         player::record_failure(&err);
         return ExitCode::FAILURE;
     }
-    // After a Stop the wallpaper, its window and its decoder are gone; only
-    // the tray icon stays, so the app can be started again from it.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if player::stopped() && first.as_deref() != Some("--preview") {
-        idle::relaunch();
-    }
     ExitCode::SUCCESS
 }
 
+/// Shows wallpapers until the app says to quit. After a Stop the wallpaper,
+/// its window and its player are gone; only the panel icon stays, so the app
+/// can be started again from it, and with it this process.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn run(path: Option<&str>) -> Result<(), Box<dyn Error>> {
-    // WAYLAND_DISPLAY is the standard way an app detects a usable Wayland
-    // session is available; falling back to X11 (directly, or via
-    // XWayland) otherwise matches how every other Wayland-aware desktop
-    // app picks its backend.
-    if env::var_os("WAYLAND_DISPLAY").is_some() {
-        backends::wayland::run(path)
-    } else {
-        backends::x11::run(path)
+    player::validate_cli_path(path)?;
+    let mut path = player::startup_wallpaper(path);
+    let mut host: Option<host::Host> = None;
+    loop {
+        // WAYLAND_DISPLAY is the standard way an app detects a usable Wayland
+        // session is available; falling back to X11 (directly, or via
+        // XWayland) otherwise matches how every other Wayland-aware desktop
+        // app picks its backend.
+        let (mut desktop, mpv): (Box<dyn host::Desktop>, _) = if env::var_os("WAYLAND_DISPLAY").is_some() {
+            let (desktop, mpv) = backends::wayland::Wayland::open()?;
+            (Box::new(desktop), mpv)
+        } else {
+            let (desktop, mpv) = backends::x11::X11::open()?;
+            (Box::new(desktop), mpv)
+        };
+        let host = match &mut host {
+            Some(host) => host,
+            none => none.insert(host::Host::new()?),
+        };
+        let result = host.play(desktop.as_mut(), &mpv, path.as_deref());
+        drop(mpv);
+        desktop.close();
+        result?;
+        if !player::stopped() {
+            return Ok(());
+        }
+        path = host.idle();
+        if path.is_none() {
+            return Ok(());
+        }
     }
 }
 

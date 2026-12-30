@@ -4,131 +4,256 @@
 //!
 //! It lives in the engine because that's the process that runs while a
 //! wallpaper plays, whether or not the Paperloom window is open — so the
-//! icon means "a wallpaper is running". Its menu talks to the engine over
-//! the same IPC channel the GUI uses (`PAUSE`/`RESUME`/`STOP`), so the tray
-//! thread never touches mpv itself.
+//! icon means "a wallpaper is running". There is no drop-down menu: every
+//! kind of click opens the app's themed widget window.
 //!
-//! Started and stopped from the engine's periodic tick (`sync`) following
-//! `Settings::show_tray_icon`. Best-effort: no tray host on the desktop
-//! means no icon, never an error.
+//! The panel asks for the icon's properties and calls its methods over the
+//! engine's one D-Bus connection (`session.rs` hands the messages over); the
+//! icon tells the panel only when something changed. Best-effort: no tray
+//! host on the desktop means no icon, never an error.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::io;
 
-use ksni::blocking::{Handle, TrayMethods};
-use ksni::{Icon, MenuItem, ToolTip, Tray};
 use paperloom_common::{TraySize, TrayStyle};
 
-struct PaperloomTray {
-    paused: bool,
-    wallpaper: Option<String>,
-    style: TrayStyle,
-    size: TraySize,
+use crate::bus::{Bus, Kind, Message, Writer};
+
+const ITEM_PATH: &str = "/StatusNotifierItem";
+const ITEM: &str = "org.kde.StatusNotifierItem";
+const MENU_PATH: &str = "/MenuBar";
+const MENU: &str = "com.canonical.dbusmenu";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+
+/// What the icon looks like and says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub paused: bool,
+    pub wallpaper: Option<String>,
+    pub style: TrayStyle,
+    pub size: TraySize,
     /// For `TrayStyle::Auto`: whether the panel is dark (→ white icon).
-    dark_panel: bool,
+    pub dark_panel: bool,
 }
 
-static HANDLE: Mutex<Option<Handle<PaperloomTray>>> = Mutex::new(None);
-/// Starting the tray failed outright (no D-Bus session, …): don't retry on
-/// every tick, only once the setting is switched off and on again.
-static FAILED: AtomicBool = AtomicBool::new(false);
-/// `TrayStyle::Auto`'s last look at the desktop theme: (when, dark).
-static PANEL: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-const PANEL_RECHECK: Duration = Duration::from_secs(10);
-
-/// Shows or hides the icon, and restyles it, to match the settings (cheap
-/// when nothing changed).
-pub fn sync(settings: &paperloom_common::Settings) {
-    let (show, style, size) = (settings.show_tray_icon, settings.tray_style, settings.tray_size);
-    // Only `Auto` looks at the theme (it shells out to `gsettings`).
-    let dark_panel = if show && style == TrayStyle::Auto { panel_dark() } else { true };
-    let mut handle = HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !show {
-        FAILED.store(false, Ordering::Relaxed);
-        crate::player::set_tray_status("off");
+impl Look {
+    fn same_icon(&self, other: &Self) -> bool {
+        (self.style, self.size, self.dark_panel) == (other.style, other.size, other.dark_panel)
     }
-    match (show, handle.is_some()) {
-        (true, false) if !FAILED.load(Ordering::Relaxed) => {
-            let wallpaper = paperloom_common::EngineState::load()
-                .current_wallpaper
-                .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
-            let tray = PaperloomTray { paused: false, wallpaper, style, size, dark_panel };
-            // Inside Flatpak the sandbox can't own the spec's well-known name.
-            let sandboxed = std::env::var_os("FLATPAK_ID").is_some();
-            // `assume_sni_available`: publish the item even if no tray host
-            // (StatusNotifierWatcher) is up yet — at login the engine often
-            // starts before the panel — and register as soon as one appears.
-            match tray.disable_dbus_name(sandboxed).assume_sni_available(true).spawn() {
-                Ok(spawned) => {
-                    *handle = Some(spawned);
-                    crate::player::set_tray_status("ok");
-                }
-                Err(err) => {
-                    FAILED.store(true, Ordering::Relaxed);
-                    eprintln!("paperloom-engine: no tray icon: {err}");
-                    crate::player::set_tray_status(&format!("failed: {err}"));
+
+    fn description(&self) -> String {
+        match (&self.wallpaper, self.paused) {
+            (Some(name), false) => format!("Playing {name}"),
+            (Some(name), true) => format!("Paused: {name}"),
+            (None, _) => "No wallpaper playing".into(),
+        }
+    }
+}
+
+pub struct Tray {
+    look: Look,
+    /// How the panel finds us: a name of our own, or inside Flatpak (which
+    /// doesn't let us own one) the connection's.
+    name: String,
+}
+
+impl Tray {
+    /// Puts the icon up. The item is there even if no tray host is running
+    /// yet (at login the engine often starts before the panel): `register`
+    /// is called again when one appears.
+    pub fn new(bus: &mut Bus, look: Look) -> io::Result<Self> {
+        let mut name = bus.name.clone();
+        if std::env::var_os("FLATPAK_ID").is_none() {
+            name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+            bus.own(&name)?;
+        }
+        let tray = Self { look, name };
+        tray.register(bus)?;
+        Ok(tray)
+    }
+
+    /// Tells the tray host, which may have just started, about the icon.
+    pub fn register(&self, bus: &mut Bus) -> io::Result<()> {
+        bus.call((WATCHER, "/StatusNotifierWatcher", WATCHER), "RegisterStatusNotifierItem", "s", |out| {
+            out.text(&self.name);
+        })?;
+        Ok(())
+    }
+
+    /// Shows `look`, telling the panel only about what is different.
+    pub fn show(&mut self, bus: &mut Bus, look: Look) -> io::Result<()> {
+        let old = std::mem::replace(&mut self.look, look);
+        if !old.same_icon(&self.look) {
+            bus.signal(ITEM_PATH, ITEM, "NewIcon")?;
+        }
+        if old.description() != self.look.description() {
+            bus.signal(ITEM_PATH, ITEM, "NewToolTip")?;
+        }
+        Ok(())
+    }
+
+    /// Answers one call from the panel.
+    pub fn answer(&self, bus: &mut Bus, message: &Message) -> io::Result<()> {
+        debug_assert_eq!(message.kind(), Kind::Call);
+        let mut read = message.read();
+        match (message.interface.as_str(), message.member.as_str()) {
+            (PROPERTIES, "Get") => {
+                let (Some(interface), Some(name)) = (read.text(), read.text()) else { return bus.refuse(message, "org.freedesktop.DBus.Error.InvalidArgs") };
+                match self.properties(interface).into_iter().find(|(known, ..)| *known == name) {
+                    Some((_, signature, value)) => bus.reply(message, "v", |out| {
+                        out.signature(signature);
+                        self.write(out, &value);
+                    }),
+                    None => bus.refuse(message, "org.freedesktop.DBus.Error.UnknownProperty"),
                 }
             }
-        }
-        (false, true) => {
-            if let Some(old) = handle.take() {
-                old.shutdown().wait();
+            (PROPERTIES, "GetAll") => {
+                let properties = self.properties(read.text().unwrap_or_default());
+                bus.reply(message, "a{sv}", |out| {
+                    out.array(8, |out| {
+                        for (name, signature, value) in &properties {
+                            out.entry(name, signature, |out| self.write(out, value));
+                        }
+                    });
+                })
             }
+            // Left and middle click open the widget where the panel says the icon is.
+            (ITEM | "", "Activate" | "SecondaryActivate") => {
+                open_widget(read.i32().zip(read.i32()));
+                bus.reply(message, "", |_| {})
+            }
+            (ITEM | "", "Scroll") => bus.reply(message, "", |_| {}),
+            // The panel is about to show a menu on a right click. That moment
+            // opens the widget window; the menu itself is empty.
+            (MENU | "", "AboutToShow") => {
+                open_widget(None);
+                bus.reply(message, "b", |out| {
+                    out.bool(false);
+                })
+            }
+            (MENU | "", "AboutToShowGroup") => {
+                open_widget(None);
+                bus.reply(message, "aiai", |out| {
+                    out.array(4, |_| {}).array(4, |_| {});
+                })
+            }
+            (MENU | "", "GetLayout") => bus.reply(message, "u(ia{sv}av)", |out| {
+                out.u32(0).group().i32(0);
+                out.array(8, |out| {
+                    out.entry("children-display", "s", |out| {
+                        out.text("submenu");
+                    });
+                });
+                out.array(1, |_| {});
+            }),
+            (MENU | "", "GetGroupProperties") => bus.reply(message, "a(ia{sv})", |out| {
+                out.array(8, |_| {});
+            }),
+            (MENU | "", "Event") => bus.reply(message, "", |_| {}),
+            (MENU | "", "EventGroup") => bus.reply(message, "ai", |out| {
+                out.array(4, |_| {});
+            }),
+            ("org.freedesktop.DBus.Introspectable", "Introspect") => {
+                let node = describe(&message.path);
+                bus.reply(message, "s", |out| {
+                    out.text(node);
+                })
+            }
+            ("org.freedesktop.DBus.Peer", "Ping") => bus.reply(message, "", |_| {}),
+            _ => bus.refuse(message, "org.freedesktop.DBus.Error.UnknownMethod"),
         }
-        (true, true) => {
-            if let Some(handle) = handle.as_ref() {
-                // ksni compares before/after and only re-sends what changed.
-                handle.update(|tray| {
-                    tray.style = style;
-                    tray.size = size;
-                    tray.dark_panel = dark_panel;
+    }
+
+    /// Every property of one of our interfaces: name, type and value.
+    fn properties(&self, interface: &str) -> Vec<(&'static str, &'static str, Value)> {
+        let text = |text: &str| Value::Text(text.to_string());
+        match interface {
+            ITEM => vec![
+                ("Category", "s", text("ApplicationStatus")),
+                ("Id", "s", text("paperloom")),
+                ("Title", "s", text("Paperloom")),
+                ("Status", "s", text("Active")),
+                ("WindowId", "i", Value::Number(0)),
+                ("IconThemePath", "s", text("")),
+                ("Menu", "o", text(MENU_PATH)),
+                ("ItemIsMenu", "b", Value::Number(0)),
+                // No theme icon name: most panels prefer a name over pixmaps, and
+                // the style/size options only exist as pixmaps.
+                ("IconName", "s", text("")),
+                ("IconPixmap", "a(iiay)", Value::Icon),
+                ("OverlayIconName", "s", text("")),
+                ("OverlayIconPixmap", "a(iiay)", Value::NoIcon),
+                ("AttentionIconName", "s", text("")),
+                ("AttentionIconPixmap", "a(iiay)", Value::NoIcon),
+                ("AttentionMovieName", "s", text("")),
+                ("ToolTip", "(sa(iiay)ss)", Value::ToolTip),
+            ],
+            MENU => vec![("Version", "u", Value::Number(3)), ("TextDirection", "s", text("ltr")), ("Status", "s", text("normal")), ("IconThemePath", "as", Value::NoTexts)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn write(&self, out: &mut Writer, value: &Value) {
+        match value {
+            Value::Text(text) => {
+                out.text(text);
+            }
+            Value::Number(number) => {
+                out.i32(*number);
+            }
+            Value::NoIcon => {
+                out.array(8, |_| {});
+            }
+            Value::NoTexts => {
+                out.array(4, |_| {});
+            }
+            Value::Icon => {
+                let (files, black) = pixmaps(&self.look);
+                out.array(8, |out| {
+                    for file in files {
+                        let size = |at: usize| i32::from_be_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+                        out.group().i32(size(0)).i32(size(4));
+                        if black {
+                            out.blob(&blacken(&file[8..]));
+                        } else {
+                            out.blob(&file[8..]);
+                        }
+                    }
                 });
             }
+            Value::ToolTip => {
+                out.group().text("paperloom").array(8, |_| {}).text("Paperloom").text(&self.look.description());
+            }
         }
-        _ => {}
     }
 }
 
-/// Takes the icon away now (handing over to a new engine, or quitting).
-pub fn shutdown() {
-    if let Some(old) = HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-        old.shutdown().wait();
-    }
+enum Value {
+    Text(String),
+    /// An integer or, as 0 or 1, a yes or no.
+    Number(i32),
+    Icon,
+    NoIcon,
+    ToolTip,
+    NoTexts,
 }
 
-/// Keeps the icon's menu/tooltip in step with the engine.
-pub fn set_paused(paused: bool) {
-    update(|tray| tray.paused = paused);
-}
-
-pub fn set_wallpaper(path: &str) {
-    let name = std::path::Path::new(path).file_stem().map(|stem| stem.to_string_lossy().into_owned());
-    update(|tray| tray.wallpaper = name);
-}
-
-fn update(f: impl FnOnce(&mut PaperloomTray)) {
-    if let Some(handle) = HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
-        handle.update(f);
-    }
-}
-
-/// Whether the desktop's panel is dark, rechecked every `PANEL_RECHECK`.
-fn panel_dark() -> bool {
-    let mut cached = PANEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match *cached {
-        Some((at, dark)) if at.elapsed() < PANEL_RECHECK => dark,
-        _ => {
-            let dark = detect_dark_panel();
-            *cached = Some((Instant::now(), dark));
-            dark
+/// What this program offers at `path`, for the panels that ask first.
+fn describe(path: &str) -> &'static str {
+    match path {
+        ITEM_PATH => {
+            r#"<node><interface name="org.kde.StatusNotifierItem"><method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method><property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/><property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/><property name="WindowId" type="i" access="read"/><property name="IconThemePath" type="s" access="read"/><property name="Menu" type="o" access="read"/><property name="ItemIsMenu" type="b" access="read"/><property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/><property name="OverlayIconName" type="s" access="read"/><property name="OverlayIconPixmap" type="a(iiay)" access="read"/><property name="AttentionIconName" type="s" access="read"/><property name="AttentionIconPixmap" type="a(iiay)" access="read"/><property name="AttentionMovieName" type="s" access="read"/><property name="ToolTip" type="(sa(iiay)ss)" access="read"/><signal name="NewIcon"/><signal name="NewToolTip"/></interface></node>"#
         }
+        MENU_PATH => {
+            r#"<node><interface name="com.canonical.dbusmenu"><method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/><arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method><method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/></method><method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/></method><method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><property name="Version" type="u" access="read"/><property name="TextDirection" type="s" access="read"/><property name="Status" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/></interface></node>"#
+        }
+        _ => r#"<node><node name="StatusNotifierItem"/><node name="MenuBar"/></node>"#,
     }
 }
 
 /// Best guess at the panel's shade from the desktop's own theme setting;
 /// dark when unsure, since most panels are.
-fn detect_dark_panel() -> bool {
+pub fn detect_dark_panel() -> bool {
     let gsettings = |schema: &str, key: &str| {
         let output = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok()?;
         output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().trim_matches('\'').to_lowercase())
@@ -177,20 +302,14 @@ fn detect_dark_panel() -> bool {
 /// the mouse pointer when the panel didn't say where. Launching it again
 /// while it's open closes it (the widget handles that itself).
 fn open_widget(at: Option<(i32, i32)>) {
-    let (x, y) = at.or_else(pointer).unwrap_or((-1, -1));
     let mut command = paperloom_common::process::command("paperloom-gui");
     command.arg("--widget");
-    if x >= 0 && y >= 0 {
+    if let Some((x, y)) = at.or_else(pointer).filter(|(x, y)| *x >= 0 && *y >= 0) {
         command.args(["--at", &x.to_string(), &y.to_string()]);
     }
     match command.spawn() {
-        // Collect the window's exit when it closes, or it lingers as a defunct process.
-        Ok(mut child) => {
-            let _ = std::thread::Builder::new().name("paperloom-widget-reap".into()).spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(err) => eprintln!("paperloom-engine: couldn't open the tray widget: {err}"),
+        Ok(child) => crate::children::collect_later(child),
+        Err(err) => paperloom_common::log::warn(&format!("couldn't open the tray widget: {err}")),
     }
 }
 
@@ -220,13 +339,14 @@ macro_rules! tray_set {
     };
 }
 
-fn pixmaps(style: TrayStyle, size: TraySize, dark_panel: bool) -> Vec<Icon> {
-    let style = match style {
-        TrayStyle::Auto if dark_panel => TrayStyle::White,
+/// The icon's files, and whether the white ones are to be drawn in black.
+fn pixmaps(look: &Look) -> ([&'static [u8]; 4], bool) {
+    let style = match look.style {
+        TrayStyle::Auto if look.dark_panel => TrayStyle::White,
         TrayStyle::Auto => TrayStyle::Black,
         other => other,
     };
-    let files: [&[u8]; 4] = match (style, size) {
+    let files = match (style, look.size) {
         (TrayStyle::Colored, TraySize::Small) => tray_set!("colored", "s"),
         (TrayStyle::Colored, TraySize::Medium) => tray_set!("colored", "m"),
         (TrayStyle::Colored, TraySize::Large) => tray_set!("colored", "l"),
@@ -234,77 +354,10 @@ fn pixmaps(style: TrayStyle, size: TraySize, dark_panel: bool) -> Vec<Icon> {
         (_, TraySize::Medium) => tray_set!("glyph", "m"),
         (_, TraySize::Large) => tray_set!("glyph", "l"),
     };
-    files
-        .iter()
-        .map(|file| {
-            let size = |at: usize| i32::from_be_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
-            let mut data = file[8..].to_vec();
-            if style == TrayStyle::Black {
-                // The glyph is white; black keeps its alpha, zeroes R, G, B.
-                for pixel in data.as_chunks_mut::<4>().0 {
-                    pixel[1..].fill(0);
-                }
-            }
-            Icon { width: size(0), height: size(4), data }
-        })
-        .collect()
+    (files, style == TrayStyle::Black)
 }
 
-impl Tray for PaperloomTray {
-    /// Left click calls `activate` (the widget opens there); right click
-    /// reaches `menu_about_to_show` (the widget opens at the pointer).
-    const MENU_ON_ACTIVATE: bool = false;
-
-    fn id(&self) -> String {
-        "paperloom".into()
-    }
-
-    fn title(&self) -> String {
-        "Paperloom".into()
-    }
-
-    /// No theme icon name: most panels prefer a name over pixmaps, and the
-    /// style/size options only exist as pixmaps.
-    fn icon_name(&self) -> String {
-        String::new()
-    }
-
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        pixmaps(self.style, self.size, self.dark_panel)
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        let description = match (&self.wallpaper, self.paused) {
-            (Some(name), false) => format!("Playing {name}"),
-            (Some(name), true) => format!("Paused: {name}"),
-            (None, _) => "No wallpaper playing".into(),
-        };
-        ToolTip { title: "Paperloom".into(), description, icon_name: "paperloom".into(), icon_pixmap: Vec::new() }
-    }
-
-    /// The tray host went away (panel restarted): keep the item alive; it
-    /// re-registers when the host comes back (`watcher_online`).
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        true
-    }
-
-    fn activate(&mut self, x: i32, y: i32) {
-        open_widget(Some((x, y)));
-    }
-
-    /// Middle click: the widget, wherever the panel says the icon is.
-    fn secondary_activate(&mut self, x: i32, y: i32) {
-        open_widget(Some((x, y)));
-    }
-
-    /// There is no drop-down menu any more. The panel is about to show one
-    /// on a right click — that moment opens the themed widget window
-    /// instead (the menu itself is empty).
-    fn menu_about_to_show(&mut self) {
-        open_widget(None);
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        Vec::new()
-    }
+/// The glyph is white; black keeps its alpha and zeroes R, G, B.
+fn blacken(pixels: &[u8]) -> Vec<u8> {
+    pixels.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], 0, 0, 0]).collect()
 }

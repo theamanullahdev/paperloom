@@ -7,18 +7,10 @@ license.workspace = true
 [dependencies]
 paperloom-common = { path = "../paperloom-common" }
 
-# Video decode/render. Requires the system libmpv-dev package to build
-# (not a pure-Rust crate — see README/AGENTS notes). Using `libmpv2`, not
-# the older `libmpv` crate: `libmpv` vendors mpv client API v1 headers and
-# refuses to run against this system's mpv 0.37 (client API v2) with a
-# VersionMismatch error — confirmed by actually running it. `libmpv2` is
-# the maintained fork that targets client API v2.
-libmpv2 = "6.0"
-
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 libc = "0.2"
 # X11 desktop integration (root-window wallpaper embedding).
-x11rb = { version = "0.14", features = ["screensaver", "randr"] }
+x11rb = { version = "0.14", features = ["screensaver", "randr", "sync"] }
 
 # Wayland desktop integration (wlr-layer-shell background layer).
 # "system" feature: links real libwayland-client.so instead of the default
@@ -26,7 +18,7 @@ x11rb = { version = "0.14", features = ["screensaver", "randr"] }
 # EGL/Mesa can actually use (the pure-Rust backend has no C-ABI-compatible
 # display to hand it).
 wayland-client = { version = "0.31", features = ["system"] }
-smithay-client-toolkit = "0.21"
+smithay-client-toolkit = { version = "0.21", default-features = false }
 
 # EGL, for driving an OpenGL context on the Wayland surface (libmpv's render
 # API needs one — Wayland has no "give mpv a window id" shortcut like X11's
@@ -36,9 +28,15 @@ smithay-client-toolkit = "0.21"
 # session here to find out whether it's actually needed yet.
 khronos-egl = { version = "6", features = ["dynamic"] }
 wayland-egl = "0.32"
-# System tray icon (StatusNotifierItem over D-Bus): the small async-io
-# backend rather than tokio, to keep the always-on engine light.
-ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+# Video decode/render on Windows and macOS. (On Linux libmpv is loaded while
+# running, by the player process only: `src/libmpv.rs`.) Using `libmpv2`, not
+# the older `libmpv` crate: `libmpv` vendors mpv client API v1 headers and
+# refuses to run against mpv 0.35 and later (client API v2) with a
+# VersionMismatch error. `libmpv2` is the maintained fork that targets
+# client API v2.
+[target.'cfg(not(all(unix, not(target_os = "macos"))))'.dependencies]
+libmpv2 = "6.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

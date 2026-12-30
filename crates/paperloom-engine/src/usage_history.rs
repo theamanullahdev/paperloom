@@ -23,21 +23,16 @@ pub fn tick() {
     if elapsed < EVERY {
         return;
     }
+    // Nobody looks while the wallpaper is at rest; what was used meanwhile is spread over the gap.
+    let missed = (elapsed.as_secs() / EVERY.as_secs()).clamp(1, KEEP as u64) as usize;
     let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
     let percent = ((cpu_now - state.cpu_at_last) / elapsed.as_secs_f64() / cores * 100.0) as f32;
     state.last = Instant::now();
     state.cpu_at_last = cpu_now;
-    state.samples.push((percent.max(0.0), resident_bytes().unwrap_or(0)));
-    if state.samples.len() > KEEP {
-        state.samples.remove(0);
-    }
+    let sample = (percent.max(0.0), resident_bytes().unwrap_or(0));
+    state.samples.extend(std::iter::repeat_n(sample, missed));
+    state.samples.drain(..state.samples.len().saturating_sub(KEEP));
     usage_history::save(&state.samples);
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn resident_raw() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    Some(statm.split_whitespace().nth(1)?.parse::<u64>().ok()? * 4096)
 }
 
 #[cfg(windows)]
@@ -57,7 +52,14 @@ fn resident_raw() -> Option<u64> {
     None
 }
 
-/// The engine's own memory (what no other program shares), falling back to the resident size.
+/// Memory the engine and its player hold.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resident_bytes() -> Option<u64> {
+    let own = paperloom_common::memory::private_bytes(std::process::id())?;
+    Some(own + crate::remote::pid().and_then(paperloom_common::memory::private_bytes).unwrap_or(0))
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
 fn resident_bytes() -> Option<u64> {
     let resident = resident_raw()?;
     Some(paperloom_common::memory::of(std::process::id(), resident))

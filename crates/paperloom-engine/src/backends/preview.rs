@@ -10,7 +10,7 @@
 
 use std::error::Error;
 use std::path::Path;
-use std::time::Duration;
+use std::os::fd::AsRawFd;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass};
@@ -60,7 +60,7 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     conn.map_window(window)?;
     conn.flush()?;
 
-    let mpv = super::x11::new_player(window)?;
+    let mpv = crate::playing::x11::new_player(window)?;
     mpv.set_property("loop-file", "inf".to_string())?;
     let _ = mpv.set_property("osc", false); // absent when mpv is built without Lua (the Flatpak)
     mpv.set_property("input-default-bindings", false)?;
@@ -82,6 +82,6 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        crate::link::wait([Some(conn.stream().as_raw_fd())], None);
     }
 }

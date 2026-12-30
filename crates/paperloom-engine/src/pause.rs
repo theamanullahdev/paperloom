@@ -7,20 +7,18 @@
 //! Linux only — Windows and macOS have their own equivalents next to their
 //! backends (`backends::windows`, `backends::macos`).
 //!
-//! Checked at a low frequency (see `backends::x11`), not every event-loop
-//! tick: the lock check shells out to `gdbus`, and none of
-//! lock state, battery level, or what's fullscreen change fast enough to
-//! need checking faster than every couple of seconds. That keeps this
-//! consistent with "near-zero idle cost" even though it isn't literally
-//! zero.
+//! Looked at only when the X server reports a change: of the window manager's
+//! properties on the root window, or of the size or place of any window. The
+//! screen lock and the battery have their own news (`session.rs`, `power.rs`).
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::process::Command;
 
 use paperloom_common::battery::{self, Battery};
 use paperloom_common::Settings;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, MapState, Window};
+use x11rb::protocol::xproto::{Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, MapState, Window};
 
 pub struct PauseDetector {
     root: Window,
@@ -29,6 +27,10 @@ pub struct PauseDetector {
     net_wm_state_fullscreen: Atom,
     net_wm_state_hidden: Atom,
     net_client_list_stacking: Atom,
+    /// Every window there is, bottom to top, when last looked at.
+    windows: RefCell<Vec<Window>>,
+    /// Whether one of them covered the wallpaper then.
+    covered: std::cell::Cell<bool>,
 }
 
 impl PauseDetector {
@@ -40,19 +42,47 @@ impl PauseDetector {
             net_wm_state_fullscreen: intern(conn, b"_NET_WM_STATE_FULLSCREEN")?,
             net_wm_state_hidden: intern(conn, b"_NET_WM_STATE_HIDDEN")?,
             net_client_list_stacking: intern(conn, b"_NET_CLIENT_LIST_STACKING")?,
+            windows: RefCell::new(Vec::new()),
+            covered: std::cell::Cell::new(false),
         })
+    }
+
+    /// Whether a change of this property of the root window matters here.
+    pub fn cares_about(&self, property: Atom) -> bool {
+        property == self.net_active_window || property == self.net_client_list_stacking
+    }
+
+    /// The window at the bottom of the stack.
+    pub fn lowest(&self) -> Option<Window> {
+        self.windows.borrow().first().copied()
+    }
+
+    pub fn covered(&self) -> bool {
+        self.covered.get()
+    }
+
+    /// Reads the list of windows, and asks to hear when one that is new
+    /// moves, changes size, or is hidden or shown.
+    fn follow_windows(&self, conn: &impl Connection) -> Vec<Window> {
+        let windows = get_property_u32_list(conn, self.root, self.net_client_list_stacking).unwrap_or_default();
+        let mut known = self.windows.borrow_mut();
+        for window in windows.iter().filter(|window| !known.contains(window)) {
+            // One that closed meanwhile only makes for an error nobody waits for.
+            let _ = conn.change_window_attributes(*window, &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY));
+        }
+        known.clone_from(&windows);
+        windows
     }
 
     /// Why the wallpaper should be paused right now, in words; `None` when it should play.
     pub fn pause_reason(&self, conn: &impl Connection, screen_width: u16, screen_height: u16, our_window: Window, settings: &Settings) -> Option<String> {
+        let windows = self.follow_windows(conn);
+        self.covered.set(self.a_window_covers_desktop(conn, &windows, screen_width, screen_height, our_window).unwrap_or(false));
         if settings.pause_on_fullscreen_app && self.active_window_is_fullscreen(conn).unwrap_or(false) {
             return Some("a fullscreen app is in front".into());
         }
-        if settings.pause_on_window_covering_desktop && self.a_window_covers_desktop(conn, screen_width, screen_height, our_window).unwrap_or(false) {
+        if settings.pause_on_window_covering_desktop && self.covered() {
             return Some("a window covers the whole desktop".into());
-        }
-        if settings.pause_on_screen_lock && screen_is_locked() {
-            return Some("the screen is locked".into());
         }
         if !settings.pause_apps.is_empty() && self.active_app_matches(conn, &settings.pause_apps) {
             return Some("an app on your pause list is in front".into());
@@ -60,9 +90,7 @@ impl PauseDetector {
         if settings.pause_when_idle_minutes > 0 && self.idle_longer_than(conn, settings.pause_when_idle_minutes) {
             return Some(format!("nothing has been touched for {} minutes", settings.pause_when_idle_minutes));
         }
-        // Last: being unplugged can go on for hours and mustn't stand in for
-        // one of the reasons above, which hide the widgets too.
-        battery_pause_reason(settings)
+        None
     }
 
     /// The focused window's program/class (WM_CLASS) contains one of `apps`.
@@ -112,11 +140,11 @@ impl PauseDetector {
     fn a_window_covers_desktop(
         &self,
         conn: &impl Connection,
+        stacking: &[Window],
         screen_width: u16,
         screen_height: u16,
         our_window: Window,
     ) -> Result<bool, Box<dyn Error>> {
-        let stacking = get_property_u32_list(conn, self.root, self.net_client_list_stacking)?;
         // EWMH: bottom-to-top order, so the topmost window is last.
         for &win in stacking.iter().rev() {
             if win == our_window {
@@ -162,32 +190,6 @@ fn get_property_u32(conn: &impl Connection, window: Window, property: Atom) -> R
 fn get_property_u32_list(conn: &impl Connection, window: Window, property: Atom) -> Result<Vec<u32>, Box<dyn Error>> {
     let reply = conn.get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)?.reply()?;
     Ok(reply.value32().map(|values| values.collect()).unwrap_or_default())
-}
-
-/// Cinnamon-specific (this app's primary target) — `cinnamon-screensaver`'s
-/// own D-Bus interface, not the generic freedesktop one, since that's what
-/// actually locks the screen on this desktop.
-///
-/// `pub(crate)`: also used directly by `backends::wayland`, which can't use
-/// `PauseDetector` as a whole (its fullscreen/window-covering checks are
-/// X11-specific, no portable Wayland equivalent exists) but can still use
-/// this one and `battery_pause_reason` below, since both are
-/// windowing-system-independent.
-pub(crate) fn screen_is_locked() -> bool {
-    Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.cinnamon.ScreenSaver",
-            "--object-path",
-            "/org/cinnamon/ScreenSaver",
-            "--method",
-            "org.cinnamon.ScreenSaver.GetActive",
-        ])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).contains("true"))
-        .unwrap_or(false)
 }
 
 /// The battery's say in it: low, or unplugged at all if the user wants that

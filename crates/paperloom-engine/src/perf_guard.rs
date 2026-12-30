@@ -1,17 +1,17 @@
 //! Keeps the engine's own CPU use low without the user doing anything.
 //!
-//! Every ~2 s tick it adds up the process's CPU time; every 30 s it turns
-//! that into "percent of one core". If a hardware-decoded wallpaper stays
+//! Now and then it reads how much CPU time the player has used; every 30 s it
+//! turns that into "percent of one core". If a hardware-decoded wallpaper stays
 //! above ~25% (or a software-decoded one above ~80%), decoding quality is
 //! lowered one step — first cheaper filtering, then skipping non-reference
 //! frames — and the new level is published for the Developers page. The
 //! level resets when another wallpaper starts. Costs two reads of a cheap
-//! counter per tick and a division every 30 s.
+//! counter and a division every 30 s.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use libmpv2::Mpv;
+use crate::mpv::Mpv;
 
 const WINDOW: Duration = Duration::from_secs(30);
 const MAX_LEVEL: u8 = 2;
@@ -30,18 +30,21 @@ pub fn level() -> u8 {
 }
 
 /// A new wallpaper starts at full quality again.
-pub fn reset() {
+pub fn reset(mpv: &Mpv) {
+    if level() > 0 {
+        apply(mpv, 0);
+    }
     *GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Called on the engine tick. `paused`: nothing is decoding, so nothing to judge.
 pub fn tick(mpv: &Mpv, enabled: bool, paused: bool, hardware: bool) {
-    crate::heap::trim_now_and_then();
     let mut slot = GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(now_cpu) = cpu_seconds() else { return };
+    let Some(now_cpu) = player_cpu_seconds() else { return };
     let guard = slot.get_or_insert_with(|| Guard { level: 0, started: Instant::now(), cpu_at_start: now_cpu });
 
-    if !enabled || paused {
+    // Less than before: a new player process, which starts counting at zero.
+    if !enabled || paused || now_cpu < guard.cpu_at_start {
         guard.started = Instant::now();
         guard.cpu_at_start = now_cpu;
         return;
@@ -68,23 +71,39 @@ fn apply(mpv: &Mpv, level: u8) {
     let set = |name: &str, value: &str| {
         let _ = mpv.set_property(name, value.to_string());
     };
-    if level >= 1 {
-        set("vd-lavc-fast", "yes");
-        set("vd-lavc-skiploopfilter", "nonref");
-    }
-    if level >= 2 {
-        set("vd-lavc-skipframe", "nonref");
-    }
+    set("vd-lavc-fast", if level >= 1 { "yes" } else { "no" });
+    set("vd-lavc-skiploopfilter", if level >= 1 { "nonref" } else { "default" });
+    set("vd-lavc-skipframe", if level >= 2 { "nonref" } else { "default" });
 }
 
-/// Total CPU time this process has used, in seconds.
+/// What the engine has used so far, including the players it started.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn cpu_seconds() -> Option<f64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Its own time, and that of the processes it has seen the end of.
+    let own: f64 = cpu_fields("self")?.iter().sum();
+    let player = crate::remote::pid().and_then(|pid| cpu_fields(&pid.to_string())).map_or(0.0, |times| times[0] + times[1]);
+    Some(own + player)
+}
+
+/// What the running player has used so far.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn player_cpu_seconds() -> Option<f64> {
+    cpu_fields(&crate::remote::pid()?.to_string()).map(|times| times[0] + times[1])
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn player_cpu_seconds() -> Option<f64> {
+    cpu_seconds()
+}
+
+/// User and system time of a process, then of its ended children, in seconds.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cpu_fields(process: &str) -> Option<[f64; 4]> {
+    let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
     // The command name may contain spaces; fields after the last ')' are fixed.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
-    Some(ticks / 100.0) // Linux's clock tick is 100 Hz.
+    let seconds = |index: usize| Some(fields.get(index)?.parse::<f64>().ok()? / 100.0); // Linux's clock tick is 100 Hz.
+    Some([seconds(11)?, seconds(12)?, seconds(13)?, seconds(14)?])
 }
 
 #[cfg(windows)]
