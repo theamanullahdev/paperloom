@@ -187,6 +187,8 @@ pub struct Settings {
     pub pause_on_fullscreen_app: bool,
     pub pause_on_screen_lock: bool,
     pub pause_on_low_battery: bool,
+    /// Pause whenever the computer isn't plugged in, however full the battery.
+    pub pause_on_battery: bool,
     pub pause_on_window_covering_desktop: bool,
     /// "Low battery" means at or below this charge, while discharging.
     pub low_battery_percent: u8,
@@ -322,6 +324,7 @@ impl Default for Settings {
             pause_on_fullscreen_app: true,
             pause_on_screen_lock: true,
             pause_on_low_battery: true,
+            pause_on_battery: false,
             pause_on_window_covering_desktop: true,
             low_battery_percent: 20,
             import_mode: ImportMode::default(),

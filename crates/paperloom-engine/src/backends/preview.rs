@@ -12,7 +12,6 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
-use libmpv2::Mpv;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass};
 use x11rb::protocol::Event;
@@ -61,10 +60,7 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     conn.map_window(window)?;
     conn.flush()?;
 
-    let mpv = Mpv::with_initializer(|init| {
-        init.set_property("wid", window as i64)?;
-        Ok(())
-    })?;
+    let mpv = super::x11::new_player(window)?;
     mpv.set_property("loop-file", "inf".to_string())?;
     let _ = mpv.set_property("osc", false); // absent when mpv is built without Lua (the Flatpak)
     mpv.set_property("input-default-bindings", false)?;

@@ -29,6 +29,8 @@ mod lock_screen;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod pause;
 mod perf_guard;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod picture;
 mod rotation;
 mod usage_history;
 mod selftest;

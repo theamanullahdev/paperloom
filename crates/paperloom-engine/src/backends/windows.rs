@@ -33,6 +33,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use libmpv2::Mpv;
+use paperloom_common::battery;
 use paperloom_common::ipc::{Command, Listener};
 use paperloom_common::Settings;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -42,7 +43,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_SWITCHDESKTOP};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -173,7 +173,6 @@ fn wait_for_retry(listener: &mut Listener, startup: &mut Option<String>, wait: D
 /// triggers. Returns `Quit` on an IPC quit, `Continue` if the window was
 /// destroyed out from under us.
 fn run_until_window_lost(window: HWND, mpv: &Mpv, listener: &mut Listener) -> Flow {
-    let mut is_paused = false;
     let mut last_check = Instant::now();
     let mut area = wallpaper_area(paperloom_common::load().screen_target, true);
     loop {
@@ -205,11 +204,7 @@ fn run_until_window_lost(window: HWND, mpv: &Mpv, listener: &mut Listener) -> Fl
             }
             sync_hotkeys(&settings.hotkey_next, &settings.hotkey_pause);
             crate::tray_windows::sync(&settings);
-            let should_pause = should_pause(&settings, window);
-            if should_pause != is_paused {
-                is_paused = should_pause;
-                player::set_paused(mpv, is_paused);
-            }
+            player::set_auto_pause(mpv, pause_reason(&settings, window));
         }
 
         std::thread::sleep(Duration::from_millis(200));
@@ -536,13 +531,26 @@ fn find_legacy_workerw() -> Option<HWND> {
 
 // --- Pause triggers -------------------------------------------------------
 
-fn should_pause(settings: &Settings, window: HWND) -> bool {
-    (settings.pause_on_fullscreen_app && fullscreen_app_running())
-        || (settings.pause_on_window_covering_desktop && desktop_covered(window))
-        || (settings.pause_on_screen_lock && screen_locked())
-        || (settings.pause_on_low_battery && battery_low(settings.low_battery_percent))
-        || (!settings.pause_apps.is_empty() && foreground_app_matches(&settings.pause_apps))
-        || (settings.pause_when_idle_minutes > 0 && idle_milliseconds() >= u64::from(settings.pause_when_idle_minutes) * 60_000)
+/// Why the wallpaper should be paused right now, in words; `None` when it should play.
+fn pause_reason(settings: &Settings, window: HWND) -> Option<String> {
+    if settings.pause_on_fullscreen_app && fullscreen_app_running() {
+        return Some("a fullscreen app is in front".into());
+    }
+    if settings.pause_on_window_covering_desktop && desktop_covered(window) {
+        return Some("a window covers the whole desktop".into());
+    }
+    if settings.pause_on_screen_lock && screen_locked() {
+        return Some("the screen is locked".into());
+    }
+    if !settings.pause_apps.is_empty() && foreground_app_matches(&settings.pause_apps) {
+        return Some("an app on your pause list is in front".into());
+    }
+    if settings.pause_when_idle_minutes > 0 && idle_milliseconds() >= u64::from(settings.pause_when_idle_minutes) * 60_000 {
+        return Some(format!("nothing has been touched for {} minutes", settings.pause_when_idle_minutes));
+    }
+    // Last: being unplugged can go on for hours and mustn't stand in for one
+    // of the reasons above, which hide the widgets too.
+    battery::pause_reason(settings, battery::read)
 }
 
 /// Lower-case file name of the program with this process id ("" if unknown).
@@ -696,20 +704,6 @@ fn screen_locked() -> bool {
     }
 }
 
-/// On battery (not plugged in) and at or below the threshold. A desktop
-/// with no battery reports flag 128 / percent 255 and never pauses.
-fn battery_low(threshold_percent: u8) -> bool {
-    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    // SAFETY: fills the struct we own.
-    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
-        return false;
-    }
-    status.ACLineStatus == 0
-        && status.BatteryFlag & 128 == 0
-        && status.BatteryLifePercent != 255
-        && status.BatteryLifePercent <= threshold_percent
-}
-
 // --- Preview --------------------------------------------------------------
 
 /// Full-screen preview (`--preview <file>`): a topmost popup on the primary
@@ -829,11 +823,11 @@ pub fn selftest(clip: Option<&str>) {
         screen_size().1
     ));
     info(format!(
-        "state: fullscreen app {}, screen locked {}, idle {} s, battery low {}",
+        "state: fullscreen app {}, screen locked {}, idle {} s, battery {}",
         fullscreen_app_running(),
         screen_locked(),
         idle_milliseconds() / 1000,
-        battery_low(20)
+        battery::read().map_or("none".to_string(), |battery| format!("{}%{}", battery.percent, if battery.discharging { " (discharging)" } else { "" }))
     ));
 
     dump_desktop_tree();

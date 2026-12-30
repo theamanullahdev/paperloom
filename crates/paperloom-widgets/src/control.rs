@@ -109,9 +109,10 @@ impl Control {
 /// The wallpaper engine says it paused itself (a fullscreen app, the lock screen, battery…)
 /// — but only if it is still running with a wallpaper. The flag stays in the state file
 /// when the engine quits or crashes while paused, and must not hide widgets for good.
+/// Being unplugged isn't a reason here (see `battery::UNPLUGGED`).
 fn engine_pause() -> Option<String> {
     let state = EngineState::load();
-    if !state.auto_paused || state.current_wallpaper.is_none() || state.engine.pid == 0 {
+    if !state.auto_paused || state.pause_reason == paperloom_common::battery::UNPLUGGED || state.current_wallpaper.is_none() || state.engine.pid == 0 {
         return None;
     }
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};

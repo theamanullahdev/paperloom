@@ -11,12 +11,12 @@ Live (video) wallpapers for Linux, Windows and macOS. Built first for Linux Mint
 
 Think "Wallpaper Engine" / "Lively Wallpaper": GUI-only, and engineered to cost effectively nothing in CPU/RAM while idle.
 
-Open the app, import an MP4 (or download one from the built-in online library), click **Set as wallpaper**, and it plays full-screen as your real desktop background. It pauses automatically when a fullscreen app is focused, the screen is locked, the battery is low, or a window covers the desktop, so it costs next to nothing when you can't see it. It has a gallery library with collections, an Online tab that searches several wallpaper sites at once, a download manager, and a tray widget.
+Open the app, import an MP4 (or download one from the built-in online library), click **Set as wallpaper**, and it plays full-screen as your real desktop background. It pauses automatically when a fullscreen app is focused, the screen is locked, the battery is low (or, if you like, whenever the computer runs on battery), or a window covers the desktop, so it costs next to nothing when you can't see it. It has a gallery library with collections, an Online tab that searches several wallpaper sites at once, a download manager, and a tray widget.
 
 | Platform | How |
 |---|---|
 | Linux (X11) | `.deb`, `.rpm`, Flatpak, or from source |
-| Linux (Wayland: Hyprland, Sway, …) | wlr-layer-shell background layer |
+| Linux (Wayland: Hyprland, Sway, …) | wlr-layer-shell background layer, on every screen |
 | Windows 10/11 | setup `.exe` or `.msi`; the window sits behind the desktop icons (including the Windows 11 24H2 layout) |
 | macOS 15+ | `.dmg`; desktop-level window on the main display |
 
@@ -27,7 +27,7 @@ Open the app, import an MP4 (or download one from the built-in online library), 
 - **Cheap to run:** imports are re-encoded in a low-priority background step only when that makes them cheaper to play (formats a graphics card can't decode, more pixels than your screen, more than 30 fps). Hardware decoding, a small decode cache, no audio decoding while muted, and a guard that lowers quality by itself if a wallpaper keeps the CPU busy.
 - **Online:** searches several sources at once, hides wallpapers you already have, opens a detail pop-up with a streaming preview, and takes pasted links.
 - **Rotation and schedule:** change the wallpaper on an interval or by a weekly schedule, even with the window closed.
-- **Pauses by itself:** fullscreen app, locked screen, low battery, covered desktop, chosen apps, or no input for a while.
+- **Pauses by itself:** fullscreen app, locked screen, low battery, any time on battery, covered desktop, chosen apps, or no input for a while.
 - **Control:** tray menu, global keyboard shortcuts, and `paperloom-gui next|pause|resume|mute|stop|status|set <name>` from a terminal.
 - **Themes:** Settings → Appearance changes how Paperloom's own window looks: colours for light and dark, fonts, corner shapes, size, where the navigation sits (left, right, top or bottom), a backdrop, picture layers (animated ones too) and the look of single parts such as buttons and pop-ups. Pick a built-in theme, download one from the online library, import one, or edit one in the app.
 - **AI agents (MCP):** switch MCP on (Settings → MCP) and an agent on your computer (Claude Code, OpenCode, Cursor, a browser agent, or anything that can make a web request) can do what the window does: set and change the wallpaper, import files and links, manage collections, search and download, place widgets. It runs only while switched on.
@@ -99,7 +99,7 @@ paperloom-gui
 
 Both programs must be installed in the same folder (the GUI starts the engine from next to itself).
 
-**Hyprland, Sway and other wlroots compositors (Wayland).** Paperloom draws the wallpaper on a `wlr-layer-shell` background layer, which these compositors provide. Wayland has no portable way to see fullscreen or covering windows, so there the wallpaper pauses for screen lock and low battery. The tray icon needs a bar with StatusNotifier support (for Waybar, enable the `tray` module); otherwise use the app window. Found a problem? [Open an issue](https://github.com/theamanullahdev/paperloom/issues).
+**Hyprland, Sway and other wlroots compositors (Wayland).** Paperloom draws the wallpaper on a `wlr-layer-shell` background layer, which these compositors provide. Wayland has no portable way to see fullscreen or covering windows, so there the wallpaper pauses for screen lock and battery. Each screen shows the whole video, decoded once for all of them; **Settings** picks all screens, the first or the second. The tray icon needs a bar with StatusNotifier support (for Waybar, enable the `tray` module); otherwise use the app window. Found a problem? [Open an issue](https://github.com/theamanullahdev/paperloom/issues).
 
 **Software centers:** Linux Mint's Software Manager and GNOME Software list apps from your enabled sources. After adding the apt repository above, `paperloom` is searchable in Mint's Software Manager like any other package.
 

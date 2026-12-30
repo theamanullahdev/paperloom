@@ -33,6 +33,7 @@ use objc2_app_kit::{
     NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSArray, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber, NSRect, NSString};
+use paperloom_common::battery::{self, Battery};
 use paperloom_common::ipc::Listener;
 use paperloom_common::Settings;
 
@@ -123,7 +124,6 @@ pub fn run(initial_path: Option<&str>) -> Result<(), Box<dyn Error>> {
         player::play(&mpv, &path);
     }
 
-    let mut is_paused = false;
     let mut last_check = Instant::now();
     loop {
         pump_events(&app, Duration::from_millis(200));
@@ -135,27 +135,45 @@ pub fn run(initial_path: Option<&str>) -> Result<(), Box<dyn Error>> {
             last_check = Instant::now();
             let settings = paperloom_common::load();
             player::periodic(&settings, &mpv);
-            let should_pause = should_pause(&settings, mtm);
-            if should_pause != is_paused {
-                is_paused = should_pause;
-                player::set_paused(&mpv, is_paused);
-            }
+            follow_screen(&window, mtm);
+            player::set_auto_pause(&mpv, pause_reason(&settings, mtm));
         }
+    }
+}
+
+/// Fits the wallpaper to its display again after a resolution change, or to
+/// the one macOS moved it to when its own was unplugged. It stays on the
+/// display it is on: `mainScreen` is wherever the keyboard focus is.
+fn follow_screen(window: &NSWindow, mtm: MainThreadMarker) {
+    let Some(screen) = window.screen().or_else(|| NSScreen::mainScreen(mtm)) else { return };
+    let frame = screen.frame();
+    if window.frame() != frame {
+        paperloom_common::log::info(&format!("screen changed: wallpaper {}x{} at {},{}", frame.size.width, frame.size.height, frame.origin.x, frame.origin.y));
+        window.setFrame_display(frame, true);
     }
 }
 
 // --- Pause triggers -------------------------------------------------------
 
-fn should_pause(settings: &Settings, mtm: MainThreadMarker) -> bool {
+/// Why the wallpaper should be paused right now, in words; `None` when it should play.
+fn pause_reason(settings: &Settings, mtm: MainThreadMarker) -> Option<String> {
     let (fullscreen, covered) = if settings.pause_on_fullscreen_app || settings.pause_on_window_covering_desktop {
         window_coverage(mtm)
     } else {
         (false, false)
     };
-    (settings.pause_on_fullscreen_app && fullscreen)
-        || (settings.pause_on_window_covering_desktop && covered)
-        || (settings.pause_on_screen_lock && screen_locked())
-        || (settings.pause_on_low_battery && battery_low(settings.low_battery_percent))
+    if settings.pause_on_fullscreen_app && fullscreen {
+        return Some("a fullscreen app is in front".into());
+    }
+    if settings.pause_on_window_covering_desktop && covered {
+        return Some("a window covers the whole desktop".into());
+    }
+    if settings.pause_on_screen_lock && screen_locked() {
+        return Some("the screen is locked".into());
+    }
+    // Last: being unplugged can go on for hours and mustn't stand in for one
+    // of the reasons above, which hide the widgets too.
+    battery::pause_reason(settings, read_battery)
 }
 
 /// CoreGraphics hands back untyped dictionaries; keys are CFStrings.
@@ -232,17 +250,15 @@ fn screen_locked() -> bool {
 /// `pmset -g batt` — e.g. "Now drawing from 'Battery Power'" then
 /// " -InternalBattery-0 (id=…) 18%; discharging; 0:42 remaining". Shelled
 /// out every ~2s, the same tradeoff the Linux backend makes for `gdbus`.
-fn battery_low(threshold_percent: u8) -> bool {
-    let Ok(out) = std::process::Command::new("pmset").args(["-g", "batt"]).output() else {
-        return false;
-    };
-    parse_pmset(&String::from_utf8_lossy(&out.stdout)).is_some_and(|(percent, on_battery)| on_battery && percent <= threshold_percent)
+fn read_battery() -> Option<Battery> {
+    let out = std::process::Command::new("pmset").args(["-g", "batt"]).output().ok()?;
+    parse_pmset(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn parse_pmset(output: &str) -> Option<(u8, bool)> {
-    let on_battery = output.contains("'Battery Power'");
+fn parse_pmset(output: &str) -> Option<Battery> {
+    let discharging = output.contains("'Battery Power'");
     let percent = output.split(['\t', ' ', ';']).find_map(|token| token.strip_suffix('%')?.parse::<u8>().ok())?;
-    Some((percent, on_battery))
+    Some(Battery { percent, discharging })
 }
 
 // --- Preview --------------------------------------------------------------
@@ -287,17 +303,17 @@ pub fn preview(path: &str) -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pmset;
+    use super::{parse_pmset, Battery};
 
     #[test]
     fn parses_pmset_on_battery() {
         let sample = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=4653155)\t18%; discharging; 0:42 remaining present: true\n";
-        assert_eq!(parse_pmset(sample), Some((18, true)));
+        assert_eq!(parse_pmset(sample), Some(Battery { percent: 18, discharging: true }));
     }
 
     #[test]
     fn parses_pmset_on_ac() {
         let sample = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t100%; charged; 0:00 remaining present: true\n";
-        assert_eq!(parse_pmset(sample), Some((100, false)));
+        assert_eq!(parse_pmset(sample), Some(Battery { percent: 100, discharging: false }));
     }
 }

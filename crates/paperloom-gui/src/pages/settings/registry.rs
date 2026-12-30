@@ -10,6 +10,7 @@ pub enum SettingId {
     PauseFullscreenApp,
     PauseScreenLock,
     PauseLowBattery,
+    PauseOnBattery,
     PauseWindowCovering,
     ImportMode,
     Theme,
@@ -73,6 +74,12 @@ pub const ENTRIES: &[Entry] = &[
         label: "Pause on low battery",
         section: "Performance & idle behavior",
         aliases: &["battery", "low battery", "power saver", "performance", "idle", "optimizer"],
+    },
+    Entry {
+        id: SettingId::PauseOnBattery,
+        label: "Pause whenever on battery",
+        section: "Performance & idle behavior",
+        aliases: &["battery", "unplugged", "not plugged in", "charger", "power saver", "save power", "laptop", "performance"],
     },
     Entry {
         id: SettingId::PauseWindowCovering,

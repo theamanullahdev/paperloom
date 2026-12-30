@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use libmpv2::Mpv;
 use paperloom_common::ipc::{Command, Listener};
@@ -97,6 +97,19 @@ fn set_audio(mpv: &Mpv, muted: bool) {
 /// ratio doesn't match the display's (`panscan=1.0` crops-to-fill).
 pub fn configure_wallpaper(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
     reset_pause_state();
+    configure_player(mpv)
+}
+
+/// The same for a player that takes over from one that broke: whatever was
+/// paused stays paused.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn configure_replacement(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
+    configure_player(mpv)?;
+    apply_pause(mpv);
+    Ok(())
+}
+
+fn configure_player(mpv: &Mpv) -> Result<(), Box<dyn Error>> {
     mpv.set_property("loop-file", "inf".to_string())?;
     let _ = mpv.set_property("osc", false); // absent when mpv is built without Lua (the Flatpak)
     mpv.set_property("input-default-bindings", false)?;
@@ -132,6 +145,7 @@ pub fn play(mpv: &Mpv, path: &str) {
         return;
     }
     paperloom_common::log::info(&format!("playing {path}"));
+    PLAYS.fetch_add(1, Ordering::Relaxed);
     crate::perf_guard::reset();
     crate::lock_screen::on_play(path);
     remember(Some(path));
@@ -142,6 +156,38 @@ pub fn play(mpv: &Mpv, path: &str) {
         }
         crate::tray::set_wallpaper(path);
     }
+}
+
+/// Shows `path` in a player that takes over from one that broke. It is the
+/// wallpaper already, so there is nothing to remember and no still frame to
+/// make.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn replay(mpv: &Mpv, path: &str) {
+    if let Err(err) = mpv.command("loadfile", &[path]) {
+        paperloom_common::log::error(&format!("couldn't play {path} again: {err}"));
+    }
+    crate::perf_guard::reset();
+}
+
+/// How many wallpapers have been started, to notice a new one.
+static PLAYS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn plays() -> u32 {
+    PLAYS.load(Ordering::Relaxed)
+}
+
+/// Whether a clip is loaded and its playback has begun.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn showing(mpv: &Mpv) -> bool {
+    mpv.get_property::<f64>("time-pos").is_ok()
+}
+
+/// The video output and decoder in use, for the log.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn output(mpv: &Mpv) -> String {
+    let text = |name: &str| mpv.get_property::<String>(name).unwrap_or_else(|_| "none".into());
+    format!("output {}, decoder {}", text("current-vo"), text("hwdec-current"))
 }
 
 fn remember(path: Option<&str>) {
@@ -185,8 +231,8 @@ type PauseKey = (bool, bool, String);
 static LAST_PAUSE: std::sync::Mutex<Option<PauseKey>> = std::sync::Mutex::new(None);
 static PAUSE_REASON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-/// Says (in words) why the automatic triggers want a pause; published with the pause state.
-pub fn set_pause_reason(reason: String) {
+/// Why the automatic triggers want a pause, in words; published with the pause state.
+fn set_pause_reason(reason: String) {
     if let Ok(mut current) = PAUSE_REASON.lock() {
         *current = reason;
     }
@@ -203,10 +249,26 @@ pub fn reset_pause_state() {
     publish_pause(false, false);
 }
 
-/// Called by the backends with the automatic pause triggers' verdict.
-pub fn set_paused(mpv: &Mpv, paused: bool) {
-    AUTO_PAUSED.store(paused && !dev().disable_auto_pause, Ordering::Relaxed);
+/// Called by the backends on every tick with why the automatic triggers want
+/// a pause (`None`: they don't). Does something only when that changed; the
+/// reason counts too, because the widgets go by it.
+pub fn set_auto_pause(mpv: &Mpv, reason: Option<String>) {
+    let reason = reason.filter(|_| !dev().disable_auto_pause);
+    let paused = reason.is_some();
+    let reason = reason.unwrap_or_default();
+    let same_reason = PAUSE_REASON.lock().is_ok_and(|current| *current == reason);
+    if AUTO_PAUSED.load(Ordering::Relaxed) == paused && same_reason {
+        return;
+    }
+    set_pause_reason(reason);
+    AUTO_PAUSED.store(paused, Ordering::Relaxed);
     apply_pause(mpv);
+}
+
+/// Whether the wallpaper is held on one frame, by the user or a trigger.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn paused() -> bool {
+    AUTO_PAUSED.load(Ordering::Relaxed) || USER_PAUSED.load(Ordering::Relaxed)
 }
 
 /// Set by `--selftest` so libmpv logs in detail.
@@ -393,10 +455,7 @@ pub fn poll_ipc(listener: &mut Listener, mpv: &Mpv) -> Flow {
         // stays (see `idle.rs`) so the app can be started again from it.
         Command::Stop => {
             let _ = mpv.command("stop", &[]);
-            remember(None);
-            STOPPED.store(true, Ordering::Relaxed);
-            #[cfg(all(unix, not(target_os = "macos")))]
-            crate::desktop_background::restore();
+            stop();
             return Flow::Quit;
         }
         // Quit (before an update) keeps the current wallpaper remembered,
@@ -409,6 +468,37 @@ pub fn poll_ipc(listener: &mut Listener, mpv: &Mpv) -> Flow {
         Command::Ping => {}
         Command::Next => crate::rotation::next(mpv),
         Command::Pause | Command::Resume => set_user_pause(mpv, command == Command::Pause),
+    }
+    Flow::Continue
+}
+
+/// Forgets the wallpaper and gives the user's own desktop background back.
+fn stop() {
+    remember(None);
+    STOPPED.store(true, Ordering::Relaxed);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    crate::desktop_background::restore();
+}
+
+/// `poll_ipc` for the moments there is no player to talk to (it is still
+/// being made). The wallpaper asked for meanwhile ends up in `next`, for
+/// `play` once there is one.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn poll_ipc_without_player(listener: &mut Listener, next: &mut Option<String>) -> Flow {
+    match listener.accept_command() {
+        Ok(Some(Command::Play(path))) if path.is_file() => *next = Some(path.to_string_lossy().into_owned()),
+        Ok(Some(Command::Stop)) => {
+            stop();
+            return Flow::Quit;
+        }
+        Ok(Some(Command::Quit)) => return Flow::Quit,
+        Ok(Some(command @ (Command::Pause | Command::Resume))) => {
+            let paused = command == Command::Pause;
+            USER_PAUSED.store(paused, Ordering::Relaxed);
+            crate::tray::set_paused(paused);
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("paperloom-engine: ipc error: {err}"),
     }
     Flow::Continue
 }

@@ -17,6 +17,7 @@
 use std::error::Error;
 use std::process::Command;
 
+use paperloom_common::battery::{self, Battery};
 use paperloom_common::Settings;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, MapState, Window};
@@ -53,16 +54,15 @@ impl PauseDetector {
         if settings.pause_on_screen_lock && screen_is_locked() {
             return Some("the screen is locked".into());
         }
-        if settings.pause_on_low_battery && battery_low(settings.low_battery_percent) {
-            return Some(format!("the battery is at or below {}%", settings.low_battery_percent));
-        }
         if !settings.pause_apps.is_empty() && self.active_app_matches(conn, &settings.pause_apps) {
             return Some("an app on your pause list is in front".into());
         }
         if settings.pause_when_idle_minutes > 0 && self.idle_longer_than(conn, settings.pause_when_idle_minutes) {
             return Some(format!("nothing has been touched for {} minutes", settings.pause_when_idle_minutes));
         }
-        None
+        // Last: being unplugged can go on for hours and mustn't stand in for
+        // one of the reasons above, which hide the widgets too.
+        battery_pause_reason(settings)
     }
 
     /// The focused window's program/class (WM_CLASS) contains one of `apps`.
@@ -171,7 +171,7 @@ fn get_property_u32_list(conn: &impl Connection, window: Window, property: Atom)
 /// `pub(crate)`: also used directly by `backends::wayland`, which can't use
 /// `PauseDetector` as a whole (its fullscreen/window-covering checks are
 /// X11-specific, no portable Wayland equivalent exists) but can still use
-/// this one and `battery_low` below, since both are
+/// this one and `battery_pause_reason` below, since both are
 /// windowing-system-independent.
 pub(crate) fn screen_is_locked() -> bool {
     Command::new("gdbus")
@@ -190,67 +190,41 @@ pub(crate) fn screen_is_locked() -> bool {
         .unwrap_or(false)
 }
 
-/// Pauses on an actual low battery, not merely "unplugged": a
-/// `powerprofilesctl get` check (the original implementation) reports
-/// `power-saver` the instant you unplug on some machines, regardless of
-/// charge level, which meant the wallpaper paused every single time it ran
-/// on battery — not what "battery saver" should mean. The threshold is a
-/// setting (`Settings::low_battery_percent`, default 20%).
-///
-/// Reads the kernel's `/sys/class/power_supply` directly (what `upower`
-/// itself reads): no process spawn every couple of seconds, and it works
-/// inside the Flatpak sandbox, where the `upower` binary doesn't exist.
-/// Falls back to `upower` if sysfs reports no battery at all.
-pub(crate) fn battery_low(threshold_percent: u8) -> bool {
-    match sysfs_battery() {
-        Some((percent, discharging)) => discharging && percent <= threshold_percent,
-        None => upower_battery_low(threshold_percent),
-    }
+/// The battery's say in it: low, or unplugged at all if the user wants that
+/// (`paperloom_common::battery`, which reads the kernel's
+/// `/sys/class/power_supply` directly, as `upower` itself does: no process
+/// spawn every couple of seconds, and it works inside the Flatpak sandbox,
+/// where the `upower` binary doesn't exist). Falls back to `upower` if that
+/// shows no battery at all.
+pub(crate) fn battery_pause_reason(settings: &Settings) -> Option<String> {
+    battery::pause_reason(settings, || battery::read().or_else(upower_battery))
 }
 
-/// `(capacity %, discharging?)` of the first battery in sysfs.
-fn sysfs_battery() -> Option<(u8, bool)> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let read = |name: &str| std::fs::read_to_string(dir.join(name)).map(|value| value.trim().to_string()).ok();
-        if read("type").as_deref() != Some("Battery") {
-            continue;
+fn upower_battery() -> Option<Battery> {
+    let list = Command::new("upower").arg("-e").output().ok()?;
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    let device = list.lines().find(|line| line.contains("BAT"))?;
+    let info = Command::new("upower").args(["-i", device.trim()]).output().ok()?;
+    parse_upower(&String::from_utf8_lossy(&info.stdout))
+}
+
+fn parse_upower(info: &str) -> Option<Battery> {
+    let field = |name: &str| info.lines().find_map(|line| line.trim().strip_prefix(name)).map(str::trim);
+    let percent = field("percentage:")?.trim_end_matches('%').parse::<u8>().ok()?;
+    Some(Battery { percent, discharging: field("state:") == Some("discharging") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_upowers_answer() {
+        let info = |state: &str| format!("  native-path:          BAT0\n  battery\n    state:               {state}\n    percentage:          18%\n");
+        assert_eq!(parse_upower(&info("discharging")), Some(Battery { percent: 18, discharging: true }));
+        for plugged_in in ["charging", "fully-charged", "pending-charge"] {
+            assert_eq!(parse_upower(&info(plugged_in)), Some(Battery { percent: 18, discharging: false }));
         }
-        let Some(percent) = read("capacity").and_then(|value| value.parse::<u8>().ok()) else { continue };
-        let discharging = read("status").as_deref() == Some("Discharging");
-        return Some((percent, discharging));
+        assert_eq!(parse_upower("no battery here"), None);
     }
-    None
-}
-
-fn upower_battery_low(threshold_percent: u8) -> bool {
-    let Some(device) = Command::new("upower")
-        .arg("-e")
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .and_then(|list| list.lines().find(|line| line.contains("BAT")).map(str::to_string))
-    else {
-        return false;
-    };
-
-    let Ok(info) = Command::new("upower").args(["-i", device.trim()]).output() else {
-        return false;
-    };
-    let info = String::from_utf8_lossy(&info.stdout);
-
-    // A charging/fully-charged battery is never "low" even if the
-    // percentage briefly reads under the threshold right after plugging
-    // in. Exact match on the state value, not a substring check —
-    // "discharging" also contains "charging".
-    let state = info.lines().find_map(|line| line.trim().strip_prefix("state:")).map(str::trim);
-    if matches!(state, Some("charging") | Some("fully-charged")) {
-        return false;
-    }
-
-    info.lines()
-        .find_map(|line| line.trim().strip_prefix("percentage:"))
-        .and_then(|value| value.trim().trim_end_matches('%').parse::<u8>().ok())
-        .is_some_and(|percent| percent <= threshold_percent)
 }

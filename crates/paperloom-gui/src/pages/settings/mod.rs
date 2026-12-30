@@ -239,6 +239,7 @@ impl State {
                     SettingId::PauseFullscreenApp => settings.pause_on_fullscreen_app = value,
                     SettingId::PauseScreenLock => settings.pause_on_screen_lock = value,
                     SettingId::PauseLowBattery => settings.pause_on_low_battery = value,
+                    SettingId::PauseOnBattery => settings.pause_on_battery = value,
                     SettingId::PauseWindowCovering => {
                         settings.pause_on_window_covering_desktop = value;
                     }
@@ -542,6 +543,10 @@ impl State {
                 item(
                     SettingId::PauseLowBattery,
                     toggler(settings.pause_on_low_battery).label("The battery is low").on_toggle(|v| Message::Toggle(SettingId::PauseLowBattery, v)).into(),
+                ),
+                item(
+                    SettingId::PauseOnBattery,
+                    toggler(settings.pause_on_battery).label("Whenever on battery").on_toggle(|v| Message::Toggle(SettingId::PauseOnBattery, v)).into(),
                 ),
                 item(
                     SettingId::PauseApps,
@@ -1140,6 +1145,7 @@ const ORDER: &[SettingId] = &[
     SettingId::ImportMode,
     SettingId::LibraryFolder,
     SettingId::PauseLowBattery,
+    SettingId::PauseOnBattery,
     SettingId::LowBatteryPercent,
     SettingId::Autostart,
     SettingId::WidgetsEnabled,
