@@ -325,6 +325,11 @@ jobs:
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
+      # The image comes with the SDK. As soon as Flathub has a newer one it is
+      # updated first, which can't be done inside an image's own layers
+      # ("Invalid cross-device link"). A volume starts as a copy of them.
+      volumes:
+        - /var/lib/flatpak
     steps:
       - uses: actions/checkout@v4
         with:
