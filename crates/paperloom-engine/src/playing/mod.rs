@@ -63,7 +63,7 @@ pub enum Order {
 }
 
 /// What the engine is told about the video, when it changes.
-const FACTS: [&str; 6] = ["hwdec-current", "video-codec", "width", "height", "container-fps", "current-vo"];
+const FACTS: [&str; 7] = ["hwdec-current", "video-codec", "width", "height", "container-fps", "current-vo", "current-ao"];
 
 /// The player's end of the line.
 pub struct Talk {
@@ -286,6 +286,8 @@ impl Talk {
 
 /// The name under which the "which screens" setting is passed on.
 pub const SCREENS: &str = "paperloom-screens";
+/// A player on Wayland says "yes" when nothing of the wallpaper can be seen.
+pub const UNSEEN: &str = "unseen";
 
 pub fn target_name(target: ScreenTarget) -> &'static str {
     match target {

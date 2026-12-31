@@ -212,6 +212,7 @@ impl Output for Wayland {
             screens::read(guard)?;
         }
         self.screens.catch_up(&mut self.queue)?;
+        self.screens.say_unseen(talk);
         screens::flush(&self.queue)?;
         if std::mem::take(&mut self.screens.painter.outdated) {
             self.screens.painter.drop_canvases(card);

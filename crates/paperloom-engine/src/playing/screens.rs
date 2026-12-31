@@ -20,9 +20,19 @@ use wayland_client::globals::{registry_queue_init, GlobalList};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_surface};
 use wayland_client::{backend::WaylandError, Connection, EventQueue, Proxy, QueueHandle};
 
+use super::Talk;
+
 /// A surface the compositor closed is made again after this long, if its
 /// screen is still there.
 const REOPEN: Duration = Duration::from_secs(2);
+
+/// A compositor asks for the next picture this soon if it shows the screen.
+/// Some still ask about once a second for one they don't show.
+pub const SOON: Duration = Duration::from_millis(250);
+
+/// The wallpaper is out of sight after this long without that: it is behind
+/// other windows, or the screens are off, locked or gone.
+const UNSEEN_AFTER: Duration = Duration::from_secs(2);
 
 /// What draws on the screens.
 pub trait Painter: Sized + 'static {
@@ -65,6 +75,8 @@ pub struct Screen<C> {
     pub stale: bool,
     /// Since when the compositor hasn't asked for the next picture.
     pub waiting: Option<Instant>,
+    /// Since when it hasn't asked soon enough for this screen to be in sight.
+    unseen: Option<Instant>,
 }
 
 impl<C> Screen<C> {
@@ -117,6 +129,10 @@ pub struct Screens<P: Painter> {
     pub changed: bool,
     /// When the compositor last closed a surface.
     closed: Option<Instant>,
+    /// Since when there has been no screen at all.
+    none: Option<Instant>,
+    /// The engine has been told that nothing can be seen.
+    unseen: bool,
     /// Setting up failed in a way that leaves nothing to draw with.
     failure: Option<Box<dyn Error>>,
 }
@@ -141,6 +157,8 @@ impl<P: Painter> Screens<P> {
             list: Vec::new(),
             changed: false,
             closed: None,
+            none: None,
+            unseen: false,
             failure: None,
         };
         Ok((conn, queue, screens))
@@ -156,6 +174,22 @@ impl<P: Painter> Screens<P> {
             self.match_outputs(&queue.handle());
         }
         self.failure.take().map_or(Ok(()), Err)
+    }
+
+    /// Tells the engine when nothing of the wallpaper can be seen, and when
+    /// something can again.
+    pub fn say_unseen(&mut self, talk: &Talk) {
+        for screen in &mut self.list {
+            if let Some(since) = screen.waiting.filter(|since| since.elapsed() > SOON) {
+                screen.unseen.get_or_insert(since);
+            }
+        }
+        self.none = self.list.is_empty().then(|| self.none.unwrap_or_else(Instant::now));
+        let long = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() >= UNSEEN_AFTER);
+        let unseen = if self.list.is_empty() { long(self.none) } else { self.list.iter().all(|screen| long(screen.unseen)) };
+        if std::mem::replace(&mut self.unseen, unseen) != unseen {
+            talk.fact(super::UNSEEN, if unseen { "yes" } else { "no" });
+        }
     }
 
     /// When to `catch_up` although the compositor has said nothing.
@@ -204,6 +238,7 @@ impl<P: Painter> Screens<P> {
                 canvas: None,
                 stale: false,
                 waiting: None,
+                unseen: None,
             });
         }
     }
@@ -269,9 +304,18 @@ impl<P: Painter> CompositorHandler for Screens<P> {
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
-        if let Some(index) = self.screen_of(surface) {
-            self.list[index].waiting = None;
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        let Some(index) = self.screen_of(surface) else { return };
+        let screen = &mut self.list[index];
+        let Some(since) = screen.waiting.take() else { return };
+        if since.elapsed() <= SOON {
+            screen.unseen = None;
+        } else {
+            // Back in sight, or only a sign of life? The next answer tells.
+            screen.unseen.get_or_insert(since);
+            surface.frame(qh, FrameCallbackData(surface.clone()));
+            surface.commit();
+            screen.waiting = Some(Instant::now());
         }
     }
 

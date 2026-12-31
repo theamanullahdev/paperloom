@@ -1,20 +1,22 @@
 //! The Wayland desktop. While the wallpaper plays there is nothing to do
-//! here: the player has its own background surfaces (`playing::wayland`),
-//! and Wayland tells no program about another's windows, so there are no
-//! pause triggers to look for either.
+//! here: the player has its own background surfaces (`playing::wayland`).
+//! Wayland tells no program about another's windows, but it does stop asking
+//! for pictures of what can't be seen, and the player passes that on.
 //!
 //! When the player ends for a pause (or because the wallpaper is a still
 //! picture) this puts the pictures it handed over on surfaces of the
 //! engine's own, just before the player's go. The compositor keeps its own
 //! copy of each, so nothing of them stays in this process. They are taken
-//! off again once a player has drawn its first frame.
+//! off again once a player has drawn its first frame. If it ended because
+//! nothing of the wallpaper could be seen, the kept pictures tell when that
+//! is over.
 
 use std::error::Error;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::time::Instant;
 
 use paperloom_common::{log, Settings};
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure};
@@ -25,18 +27,21 @@ use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_shm_pool, wl_sur
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 
 use crate::host::{Desktop, Heard};
-use crate::playing::{target_name, SCREENS};
+use crate::playing::screens::SOON;
+use crate::playing::{target_name, SCREENS, UNSEEN};
 use crate::remote::Mpv;
 
 pub struct Wayland {
     stills: Option<(Connection, EventQueue<Stills>, Stills)>,
+    /// Nothing of the wallpaper can be seen.
+    unseen: bool,
 }
 
 impl Wayland {
     /// Fails if this compositor has no way to show a wallpaper.
     pub fn open() -> Result<(Self, Mpv), Box<dyn Error>> {
         drop(Stills::connect()?);
-        Ok((Self { stills: None }, Mpv::new(vec!["wayland".into()])))
+        Ok((Self { stills: None, unseen: false }, Mpv::new(vec!["wayland".into()])))
     }
 }
 
@@ -62,7 +67,9 @@ impl Desktop for Wayland {
             stills.outdated = false;
             mpv.redraw();
         }
-        Ok(Heard::default())
+        let seen = self.unseen && stills.seen;
+        self.unseen &= !seen;
+        Ok(Heard { changed: seen, ..Heard::default() })
     }
 
     fn check(&mut self, mpv: &Mpv, settings: &Settings) -> Option<String> {
@@ -71,7 +78,14 @@ impl Desktop for Wayland {
             let _ = mpv.set_property(SCREENS, target);
             mpv.redraw();
         }
+        if self.stills.is_none() {
+            self.unseen = mpv.get_property::<String>(UNSEEN).is_ok_and(|said| said == "yes");
+        }
         None
+    }
+
+    fn unseen(&self) -> bool {
+        self.unseen
     }
 
     fn watch(&mut self, _mpv: &Mpv) -> Option<Instant> {
@@ -83,7 +97,9 @@ impl Desktop for Wayland {
     }
 
     fn keep(&mut self, pictures: Vec<(String, OwnedFd)>) -> bool {
+        let unseen = self.unseen;
         let shown = Stills::connect().and_then(|(conn, mut queue, mut stills)| {
+            stills.watching = unseen;
             stills.show(&mut queue, pictures)?;
             Ok((conn, queue, stills))
         });
@@ -116,6 +132,19 @@ struct Still {
     /// In the compositor's units.
     size: (u32, u32),
     shown: bool,
+    /// When the compositor was last asked to say when the next picture is
+    /// due, and how many times running it has answered soon.
+    asked: Instant,
+    soon: u8,
+}
+
+impl Still {
+    /// For an answer as soon as the picture is on screen. Goes with the next commit.
+    fn ask(&mut self, qh: &QueueHandle<Stills>) {
+        let surface = self.layer.wl_surface();
+        surface.frame(qh, FrameCallbackData(surface.clone()));
+        self.asked = Instant::now();
+    }
 }
 
 struct Stills {
@@ -126,6 +155,9 @@ struct Stills {
     shm: wl_shm::WlShm,
     screens: Vec<Still>,
     outdated: bool,
+    /// Whether to find out when the pictures can be seen, and that they can.
+    watching: bool,
+    seen: bool,
 }
 
 type Connected = (Connection, EventQueue<Stills>, Stills);
@@ -143,6 +175,8 @@ impl Stills {
             shm: globals.bind(&qh, 1..=1, ()).map_err(|err| format!("wl_shm not available: {err}"))?,
             screens: Vec::new(),
             outdated: false,
+            watching: false,
+            seen: false,
         };
         // The second one is for what the screens say about themselves.
         queue.roundtrip(&mut stills)?;
@@ -179,12 +213,13 @@ impl Stills {
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_size(0, 0);
             layer.commit();
-            self.screens.push(Still { layer, buffer: Some(buffer), size: ((width / scale) as u32, (height / scale) as u32), shown: false });
+            self.screens.push(Still { layer, buffer: Some(buffer), size: ((width / scale) as u32, (height / scale) as u32), shown: false, asked: Instant::now(), soon: 0 });
         }
         // One for the sizes, one for the pictures.
         queue.roundtrip(self)?;
         queue.roundtrip(self)?;
-        if self.screens.is_empty() || self.screens.iter().any(|screen| !screen.shown) {
+        let missing = self.screens.is_empty() && self.output_state.outputs().next().is_some();
+        if missing || self.screens.iter().any(|screen| !screen.shown) {
             return Err("the compositor didn't take the picture".into());
         }
         self.outdated = false;
@@ -198,7 +233,7 @@ impl LayerShellHandler for Stills {
         self.outdated = true;
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
         let Some(screen) = self.screens.iter_mut().find(|screen| screen.layer.wl_surface() == layer.wl_surface()) else { return };
         if screen.shown {
             // It has to be answered; a new size also needs a new picture.
@@ -209,6 +244,9 @@ impl LayerShellHandler for Stills {
         if configure.new_size == screen.size {
             layer.wl_surface().attach(screen.buffer.as_ref(), 0, 0);
             layer.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
+            if self.watching {
+                screen.ask(qh);
+            }
             layer.commit();
             screen.shown = true;
         }
@@ -245,7 +283,21 @@ impl OutputHandler for Stills {
 impl CompositorHandler for Stills {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    /// Two quick answers running mean that the picture is on screen. The first
+    /// may come at any moment, and be no more than a sign of life.
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        let Some(screen) = self.screens.iter_mut().find(|screen| screen.layer.wl_surface() == surface) else { return };
+        if self.seen {
+            return;
+        }
+        screen.soon = if screen.asked.elapsed() <= SOON { screen.soon + 1 } else { 0 };
+        if screen.soon >= 2 {
+            self.seen = true;
+        } else {
+            screen.ask(qh);
+            screen.layer.commit();
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }

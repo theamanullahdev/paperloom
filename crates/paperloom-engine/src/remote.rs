@@ -25,6 +25,7 @@ pub use crate::libmpv::Error;
 use crate::libmpv::{Give, Take};
 use crate::light::{self, LIGHT};
 use crate::link::Link;
+use crate::playing::UNSEEN;
 
 /// A pause this long ends the player. Shorter ones (a glance at a fullscreen
 /// window) aren't worth starting it again for.
@@ -48,6 +49,8 @@ pub fn pid() -> Option<u32> {
 pub enum News {
     /// Its picture is on screen.
     Shown,
+    /// It can be seen no more, or again (Wayland).
+    Sight,
     /// The picture of one screen, to be shown once the player has ended:
     /// which screen and how it is laid out, in the desktop's own words.
     Still(String, OwnedFd),
@@ -150,7 +153,8 @@ impl Mpv {
                     state.step_aside();
                 }
                 (state.file, state.position, state.shown, state.outdated, state.retry) = (Some((*path).to_string()), None, None, true, None);
-                state.facts.clear();
+                // All but this were about the file before.
+                state.facts.retain(|(name, _)| name == UNSEEN);
                 // One that is getting ready to end may be past listening.
                 if state.player.as_ref().is_some_and(|player| player.resting) {
                     state.end();
@@ -206,6 +210,9 @@ impl Mpv {
                     ("fact", _) => {
                         let (name, value) = rest.split_once(' ').unwrap_or((&rest, ""));
                         put(&mut state.facts, name, value);
+                        if name == UNSEEN {
+                            news.push(News::Sight);
+                        }
                     }
                     ("shown", _) => {
                         state.shown = Some(Instant::now());
@@ -281,6 +288,8 @@ impl State {
             Ok(player) => {
                 PID.store(player.process.id(), Ordering::Relaxed);
                 self.player = Some(player);
+                // It has yet to find out for itself.
+                self.facts.retain(|(name, _)| name != UNSEEN);
                 self.shown = None;
             }
             Err(err) => {

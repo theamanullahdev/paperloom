@@ -37,6 +37,7 @@ use crate::pause::PauseDetector;
 use crate::picture::{self, Verdict, Watch, MAX_REBUILDS};
 use crate::player;
 use crate::remote::Mpv;
+use crate::screen_power_x11::ScreenPower;
 
 /// How often the picture is looked at until it has been seen.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -50,6 +51,7 @@ pub struct X11 {
     placement: Placement,
     detector: PauseDetector,
     idle: IdleAlarm,
+    power: ScreenPower,
     hotkeys: crate::hotkeys_x11::Hotkeys,
     watch: Watch,
     look_at: Option<Instant>,
@@ -74,9 +76,10 @@ impl X11 {
         let window = create_window(&conn, &screen, placement.area)?;
         let detector = PauseDetector::new(&conn, root)?;
         let idle = IdleAlarm::new(&conn);
+        let power = ScreenPower::new();
         let mpv = Mpv::new(place(window));
         let hotkeys = crate::hotkeys_x11::Hotkeys::new(root);
-        let desktop = Self { conn, screen, window, placement, detector, idle, hotkeys, watch: Watch::new(), look_at: None, lowered: None, kept: None, plays: player::plays() };
+        let desktop = Self { conn, screen, window, placement, detector, idle, power, hotkeys, watch: Watch::new(), look_at: None, lowered: None, kept: None, plays: player::plays() };
         Ok((desktop, mpv))
     }
 
@@ -181,7 +184,7 @@ impl Desktop for X11 {
         Some(self.conn.stream().as_raw_fd())
     }
 
-    fn dispatch(&mut self, _mpv: &Mpv, _settings: &Settings) -> Result<Heard, Box<dyn Error>> {
+    fn dispatch(&mut self, mpv: &Mpv, _settings: &Settings) -> Result<Heard, Box<dyn Error>> {
         let mut heard = Heard::default();
         while let Some(event) = self.conn.poll_for_event()? {
             match &event {
@@ -193,6 +196,7 @@ impl Desktop for X11 {
                 _ => {}
             }
         }
+        heard.changed |= player::showing(mpv) && !player::paused() && self.power.turn(&self.conn, &self.idle);
         Ok(heard)
     }
 
@@ -210,12 +214,20 @@ impl Desktop for X11 {
         let (width, height) = self.placement.screen;
         let reason = self.detector.pause_reason(&self.conn, width, height, self.window, settings);
         self.stay_lowest();
+        if self.power.off() {
+            self.power.ask(&self.conn, &self.idle);
+        }
         reason
+    }
+
+    fn unseen(&self) -> bool {
+        self.power.off()
     }
 
     fn watch(&mut self, mpv: &Mpv) -> Option<Instant> {
         self.look(mpv);
-        self.look_at
+        let power = self.power.due().filter(|_| player::showing(mpv) && !player::paused());
+        [self.look_at, power].into_iter().flatten().min()
     }
 
     fn can_keep(&self) -> bool {

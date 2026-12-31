@@ -33,6 +33,10 @@ const HOUSEKEEPING: Duration = Duration::from_secs(10);
 /// In developer mode the figures shown there are kept fresh.
 const HOUSEKEEPING_DEVELOPER: Duration = Duration::from_secs(2);
 
+/// The pause reason while nothing of the wallpaper can be seen: the screen is
+/// off, or the compositor shows no part of it.
+const UNSEEN: &str = "it can't be seen right now";
+
 /// A windowing system the wallpaper can be put on.
 pub trait Desktop {
     fn fd(&self) -> Option<RawFd>;
@@ -43,6 +47,9 @@ pub trait Desktop {
     /// Puts everything in its place, and says why the wallpaper should be
     /// paused, if the desktop knows a reason.
     fn check(&mut self, mpv: &Mpv, settings: &Settings) -> Option<String>;
+
+    /// Nothing of the wallpaper can be seen, as far as the desktop knows.
+    fn unseen(&self) -> bool;
 
     /// Called every time round. Returns when it wants to be called again
     /// although nothing happened.
@@ -133,9 +140,11 @@ impl Host {
                 match news {
                     News::Shown => {
                         desktop.shown(mpv);
+                        check_at = Instant::now();
                         // What is playing is known now: publish it.
                         housekeeping_at = Instant::now();
                     }
+                    News::Sight => check_at = Instant::now(),
                     News::Still(screen, picture) => stills.push((screen, picture)),
                     News::Rested => {
                         if desktop.keep(std::mem::take(&mut stills)) {
@@ -178,9 +187,11 @@ impl Host {
         player::refresh_dev(&self.settings);
         self.settings.show_tray_icon &= !player::dev().disable_tray;
         let locked = || (self.settings.pause_on_screen_lock && self.session.locked()).then(|| "the screen is locked".to_string());
+        let reason = desktop.check(mpv, &self.settings).or_else(locked);
+        let reason = reason.or_else(|| (desktop.unseen() && !audible(mpv)).then(|| UNSEEN.to_string()));
         // The battery comes last: being unplugged can go on for hours and mustn't
-        // stand in for one of the other reasons, which hide the widgets too.
-        let reason = desktop.check(mpv, &self.settings).or_else(locked).or_else(|| crate::pause::battery_pause_reason(&self.settings));
+        // stand in for one of the other reasons, which stop the widgets too.
+        let reason = reason.or_else(|| crate::pause::battery_pause_reason(&self.settings));
         player::set_auto_pause(mpv, reason);
         crate::lock_screen::tick(&self.settings);
     }
@@ -218,4 +229,11 @@ impl Host {
             self.sleep(&[None, None], &[]);
         }
     }
+}
+
+/// Whether the wallpaper can be heard. Until some of it has been shown it may
+/// turn out to have sound.
+fn audible(mpv: &Mpv) -> bool {
+    let silent = || mpv.get_property::<String>("current-ao").map_or(true, |output| output == "null");
+    !mpv.get_property::<bool>("mute").unwrap_or(true) && !(player::showing(mpv) && silent())
 }

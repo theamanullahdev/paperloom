@@ -24,8 +24,7 @@ impl IdleAlarm {
     /// Asks for an event each time the idle time passes `minutes`, either way
     /// (0: none).
     pub fn set(&mut self, conn: &impl Connection, minutes: u32) {
-        let Some(counter) = self.counter else { return };
-        if self.minutes == minutes {
+        if self.counter.is_none() || self.minutes == minutes {
             return;
         }
         self.minutes = minutes;
@@ -34,16 +33,17 @@ impl IdleAlarm {
         }
         if minutes > 0 {
             let limit = i64::from(minutes) * 60_000;
-            for (test, value) in [(TESTTYPE::POSITIVE_TRANSITION, limit), (TESTTYPE::NEGATIVE_TRANSITION, limit - 1)] {
-                let Ok(alarm) = conn.generate_id() else { continue };
-                let value = Int64 { hi: (value >> 32) as i32, lo: value as u32 };
-                // Without a step (`delta`) the alarm stays set after it goes off.
-                let wanted = CreateAlarmAux::new().counter(counter).value_type(VALUETYPE::ABSOLUTE).value(value).test_type(test).delta(Int64 { hi: 0, lo: 0 }).events(1);
-                if conn.sync_create_alarm(alarm, &wanted).is_ok() {
-                    self.alarms.push(alarm);
-                }
-            }
+            self.alarms = [(TESTTYPE::POSITIVE_TRANSITION, limit), (TESTTYPE::NEGATIVE_TRANSITION, limit - 1)].into_iter().filter_map(|(test, value)| self.alarm(conn, test, value)).collect();
         }
         let _ = conn.flush();
+    }
+
+    /// An event each time the idle time passes `limit` milliseconds, the way `test` says.
+    pub fn alarm(&self, conn: &impl Connection, test: TESTTYPE, limit: i64) -> Option<Alarm> {
+        let (counter, alarm) = (self.counter?, conn.generate_id().ok()?);
+        let value = Int64 { hi: (limit >> 32) as i32, lo: limit as u32 };
+        // Without a step (`delta`) the alarm stays set after it goes off.
+        let wanted = CreateAlarmAux::new().counter(counter).value_type(VALUETYPE::ABSOLUTE).value(value).test_type(test).delta(Int64 { hi: 0, lo: 0 }).events(1);
+        conn.sync_create_alarm(alarm, &wanted).ok().map(|_| alarm)
     }
 }

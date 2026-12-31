@@ -51,6 +51,8 @@ mod picture;
 mod rotation;
 mod usage_history;
 mod selftest;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod screen_power_x11;
 mod player;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod playing;

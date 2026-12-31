@@ -99,7 +99,7 @@ paperloom-gui
 
 Both programs must be installed in the same folder (the GUI starts the engine from next to itself).
 
-**Hyprland, Sway and other wlroots compositors (Wayland).** Paperloom draws the wallpaper on a `wlr-layer-shell` background layer, which these compositors provide. Wayland has no portable way to see fullscreen or covering windows, so there the wallpaper pauses for screen lock and battery. Each screen shows the whole video, decoded once for all of them; **Settings** picks all screens, the first or the second. The tray icon needs a bar with StatusNotifier support (for Waybar, enable the `tray` module); otherwise use the app window. Found a problem? [Open an issue](https://github.com/theamanullahdev/paperloom/issues).
+**Hyprland, Sway and other wlroots compositors (Wayland).** Paperloom draws the wallpaper on a `wlr-layer-shell` background layer, which these compositors provide. It pauses for screen lock and battery, and whenever the compositor no longer shows any of it: behind a fullscreen app, with the screens off, on an empty output. Each screen shows the whole video, decoded once for all of them; **Settings** picks all screens, the first or the second. The tray icon needs a bar with StatusNotifier support (for Waybar, enable the `tray` module); otherwise use the app window. Found a problem? [Open an issue](https://github.com/theamanullahdev/paperloom/issues).
 
 **Software centers:** Linux Mint's Software Manager and GNOME Software list apps from your enabled sources. After adding the apt repository above, `paperloom` is searchable in Mint's Software Manager like any other package.
 

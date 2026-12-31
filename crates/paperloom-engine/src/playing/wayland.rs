@@ -64,6 +64,7 @@ pub fn run(mut talk: Talk) -> Result<(), Box<dyn Error>> {
 
     loop {
         screens.catch_up(&mut queue)?;
+        screens.say_unseen(&talk);
         if talk.events(mpv) {
             // It plays, so there is a frame, even if mpv gave up waiting for
             // us to take it (as with no screen to draw on).
