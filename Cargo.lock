@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-common"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "directories",
  "libc",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-engine"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "khronos-egl",
  "libc",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-fetch"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "flate2",
  "paperloom-common",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-gui"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "chrono-tz",
  "flate2",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-mcp"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "paperloom-common",
  "paperloom-fetch",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-skin"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "cosmic-text",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-theme"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "serde",
  "toml",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-widgets"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "chrono-tz",
