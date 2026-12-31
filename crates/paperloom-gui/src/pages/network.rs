@@ -91,7 +91,7 @@ impl Meter {
         }
         self.seeded = true;
         let mut seeded: VecDeque<f32> = history.iter().flat_map(|rate| [*rate; 4]).collect();
-        seeded.extend(self.samples.drain(..));
+        seeded.append(&mut self.samples);
         while seeded.len() > MAX_SAMPLES {
             seeded.pop_front();
         }

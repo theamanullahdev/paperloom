@@ -109,9 +109,9 @@ impl Scaling {
                 lists.small[index] = lists.small[index - 1];
             }
         }
-        for index in 0..if large { 2 } else { 0 } {
+        for (list, default) in lists.large.iter_mut().zip(&Self::DEFAULT.large).take(if large { 2 } else { 0 }) {
             if bits.bit()? {
-                Self::list(bits, &mut lists.large[index], &Self::DEFAULT.large[index])?;
+                Self::list(bits, list, default)?;
             }
         }
         Ok(lists)
