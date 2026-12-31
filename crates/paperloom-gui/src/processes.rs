@@ -361,8 +361,15 @@ mod tests {
         }
         let sleep = ["/usr/bin/sleep", "/bin/sleep"].iter().find_map(|path| std::fs::canonicalize(path).ok()).expect("sleep");
         let mut child = std::process::Command::new(&sleep).arg("61.25").spawn().unwrap();
-        let found = copies_of(&sleep).into_iter().find(|running| running.arguments.iter().any(|argument| argument == "61.25")).expect("the one just started");
-        assert_eq!(found.pid, child.id());
+        // A program is listed a moment before its arguments are.
+        let look = |_| {
+            let found = copies_of(&sleep).into_iter().find(|running| running.pid == child.id() && running.arguments.iter().any(|argument| argument == "61.25"));
+            found.or_else(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                None
+            })
+        };
+        let found = (0..1000).find_map(look).expect("the one just started");
         assert!(found.running_for < Duration::from_secs(60));
         assert!(end(found.pid));
         assert!(!child.wait().unwrap().success());
