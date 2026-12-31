@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use paperloom_common::ipc::{self, Command};
 use paperloom_common::{EngineState, Settings};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+use crate::processes::{self, Process};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
@@ -241,31 +242,32 @@ fn benchmark(length: Duration) -> String {
     if info.pid == 0 {
         return "No engine is running. Set a wallpaper first.".into();
     }
-    let pid = Pid::from_u32(info.pid);
-    let mut system = System::new();
-    let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-    let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32);
-
-    let (mut cpu, mut peak, mut memory, mut samples) = (0.0f32, 0.0f32, 0u64, 0u32);
+    // The engine and the player it started, together.
+    let look = || {
+        let all: Vec<Process> = processes::paperloom().into_iter().filter(Process::is_engine).collect();
+        let running = all.iter().any(|process| process.pid == info.pid);
+        running.then(|| (all.iter().map(|process| process.cpu).sum::<f64>(), all.iter().map(|process| process.memory).sum::<u64>()))
+    };
+    const STOPPED: &str = "The engine stopped during the measurement.";
+    let Some((first, mut memory)) = look() else { return STOPPED.into() };
+    let (mut before, mut peak) = (first, 0.0f64);
     let started = Instant::now();
+    let mut at = started;
     while started.elapsed() < length {
         std::thread::sleep(Duration::from_secs(1));
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-        let Some(process) = system.process(pid) else { return "The engine stopped during the measurement.".into() };
-        cpu += process.cpu_usage();
-        peak = peak.max(process.cpu_usage());
-        memory = memory.max(process.memory());
-        samples += 1;
+        let Some((cpu, held)) = look() else { return STOPPED.into() };
+        let now = Instant::now();
+        peak = peak.max((cpu - before) / (now - at).as_secs_f64() * 100.0);
+        (before, at, memory) = (cpu, now, memory.max(held));
     }
     let state = EngineState::load().engine;
-    let average = cpu / samples.max(1) as f32;
+    let average = (before - first).max(0.0) / started.elapsed().as_secs_f64() * 100.0;
     format!(
         "{}s on engine {}: CPU avg {:.1}% of one core ({:.2}% of the whole CPU), peak {:.1}%, memory {:.0} MB\ndecoder: {}, codec {}, {}x{} at {:.0} fps, output {}, dropped {}",
         length.as_secs(),
         info.pid,
         average,
-        average / cores,
+        average / f64::from(processes::cores()),
         peak,
         memory as f64 / 1_048_576.0,
         if state.hwdec.is_empty() || state.hwdec == "no" { "software" } else { state.hwdec.as_str() },

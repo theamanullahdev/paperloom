@@ -1,0 +1,127 @@
+//! The fonts installed on this computer. A program that brings its own fonts
+//! rarely needs them, and looking through them all takes longer than the rest
+//! of its start, so it is put off until something does: a letter the
+//! program's fonts don't have, or a font asked for by name.
+
+use std::borrow::Cow;
+use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::task::{Poll, Waker};
+
+use cosmic_text::fontdb::{Database, Family};
+
+use crate::graphics::text::font_system;
+
+const NOT_YET: u8 = 0;
+const LOOKING: u8 = 1;
+const HERE: u8 = 2;
+
+/// Without `put_off` they are read at the start, as iced does by itself.
+static STATE: AtomicU8 = AtomicU8::new(HERE);
+static WAITING: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
+
+/// Leaves the computer's fonts for later. Called first thing in `main`.
+///
+/// # Safety
+///
+/// No other thread may be running yet: this sets an environment variable for
+/// a moment, the only way to tell the font library where (not) to look.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub unsafe fn put_off() {
+    const VARIABLE: &str = "FONTCONFIG_FILE";
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);
+    let nowhere = folder.join(format!("paperloom-fonts-{}.conf", std::process::id()));
+    if std::fs::write(&nowhere, "<fontconfig><dir>/nonexistent</dir></fontconfig>").is_err() {
+        return;
+    }
+    let before = std::env::var_os(VARIABLE);
+    // SAFETY: no other thread is running, says the caller.
+    unsafe { std::env::set_var(VARIABLE, &nowhere) };
+    let _ = font_system();
+    // SAFETY: as above; the font library starts no threads.
+    match before {
+        Some(before) => unsafe { std::env::set_var(VARIABLE, before) },
+        None => unsafe { std::env::remove_var(VARIABLE) },
+    }
+    let _ = std::fs::remove_file(nowhere);
+    STATE.store(NOT_YET, Ordering::Release);
+}
+
+/// Whether the computer's fonts can be used, as opposed to not having been read.
+pub fn are_here() -> bool {
+    STATE.load(Ordering::Acquire) == HERE
+}
+
+/// Has the computer's fonts read on a thread of their own, the first time this is called.
+pub fn need() {
+    if STATE.load(Ordering::Relaxed) != NOT_YET || STATE.swap(LOOKING, Ordering::AcqRel) != NOT_YET {
+        return;
+    }
+    // Not here and now if that fails: the caller may be in the middle of drawing.
+    if std::thread::Builder::new().name("fonts".into()).spawn(read).is_err() {
+        STATE.store(NOT_YET, Ordering::Release);
+    }
+}
+
+fn read() {
+    // The slow part, with nobody waiting for it.
+    let mut found = Database::new();
+    found.load_system_fonts();
+    if let Ok(mut fonts) = font_system().write() {
+        let all = fonts.raw().db_mut();
+        all.set_monospace_family(found.family_name(&Family::Monospace));
+        all.set_sans_serif_family(found.family_name(&Family::SansSerif));
+        all.set_serif_family(found.family_name(&Family::Serif));
+        for face in found.faces() {
+            all.push_face_info(face.clone());
+        }
+        // No font at all, but iced lays its text out again after one was loaded.
+        fonts.load_font(Cow::Owned(Vec::new()));
+    }
+    STATE.store(HERE, Ordering::Release);
+    for waker in WAITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain(..) {
+        waker.wake();
+    }
+}
+
+/// Ends once they have been read: what is on the screen should be laid out again.
+pub fn arrived() -> impl Future<Output = ()> + Send {
+    poll_fn(|context| {
+        let mut waiting = WAITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if are_here() {
+            return Poll::Ready(());
+        }
+        waiting.push(context.waker().clone());
+        Poll::Pending
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_computers_fonts_come_when_needed() {
+        // The other tests don't touch fonts of this computer, and `need` is all that reads `STATE`.
+        assert!(are_here());
+        need();
+        STATE.store(NOT_YET, Ordering::Release);
+        let before = {
+            let mut fonts = font_system().write().unwrap();
+            (fonts.version(), fonts.raw().db().len())
+        };
+        need();
+        need();
+        let mut arrived = std::pin::pin!(arrived());
+        let started = std::time::Instant::now();
+        while arrived.as_mut().poll(&mut std::task::Context::from_waker(Waker::noop())).is_pending() {
+            assert!(started.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut fonts = font_system().write().unwrap();
+        assert!(fonts.version() > before.0);
+        // Read twice in this test, once each way.
+        assert!(fonts.raw().db().len() >= before.1);
+    }
+}

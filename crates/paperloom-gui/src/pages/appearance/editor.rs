@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, pick_list, row, scrollable, slider, text, text_editor, text_input, toggler, Space};
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Task};
+use iced::{Alignment, Background, Border, Color, Element, Length, Task};
 
 use paperloom_theme::{Anchor, Colors, Layer, Listed, Nav, NavStyle, Part, Theme, PARTS};
 
@@ -495,7 +495,7 @@ impl State {
             Tab::Backdrop => self.backdrop(t),
             Tab::Layers => self.layers(t),
             Tab::Parts => self.parts(t),
-            Tab::Raw => text_editor(&self.raw).on_action(Message::Raw).font(Font::MONOSPACE).size(13).height(Length::Fill).into(),
+            Tab::Raw => text_editor(&self.raw).on_action(Message::Raw).font(theme::mono()).size(13).height(Length::Fill).into(),
         };
 
         let mut side = column![
@@ -561,7 +561,7 @@ impl State {
     fn fonts<'a>(&'a self, t: theme::Tokens) -> Element<'a, Message> {
         let font_row = |label: &'static str, hint: &'static str, name: &str, which: pick::Which, field: Words| {
             let shown = if name.is_empty() { "Paperloom's own".to_string() } else { name.to_string() };
-            let face = if name.is_empty() { theme::body_font() } else { Font::with_name(theme::family(name)) };
+            let face = if name.is_empty() { theme::body_font() } else { theme::font(name) };
             column![
                 text(label).size(13).color(t.foreground),
                 row![
@@ -584,7 +584,7 @@ impl State {
         ]
         .spacing(14);
         for file in &self.draft.fonts.files {
-            rows = rows.push(text(file.clone()).size(13).font(Font::MONOSPACE).color(t.foreground));
+            rows = rows.push(text(file.clone()).size(13).font(theme::mono()).color(t.foreground));
         }
         rows.into()
     }
@@ -628,7 +628,7 @@ impl State {
         let picture: Element<'a, Message> = if backdrop.image.is_empty() {
             text("No picture").size(13).color(t.muted_foreground).into()
         } else {
-            row![text(backdrop.image.clone()).size(13).font(Font::MONOSPACE).color(t.foreground), button(ui::label("Take it out").size(12)).style(ui::ghost).padding([4, 8]).on_press(Message::ClearBackdrop)].spacing(8).align_y(Alignment::Center).into()
+            row![text(backdrop.image.clone()).size(13).font(theme::mono()).color(t.foreground), button(ui::label("Take it out").size(12)).style(ui::ghost).padding([4, 8]).on_press(Message::ClearBackdrop)].spacing(8).align_y(Alignment::Center).into()
         };
         column![
             text("Behind the pages: a gradient, a picture, or both. Give the Background and Surface colours some see-through (#RRGGBBAA) to let it show.").size(12).color(t.muted_foreground),
@@ -654,7 +654,7 @@ impl State {
             let name = if layer.frames.is_empty() { layer.image.clone() } else { format!("{} frames, {} a second", layer.frames.len(), layer.fps) };
             let corners: Vec<Corner> = ANCHORS.iter().map(|anchor| Corner(*anchor)).collect();
             let card = column![
-                row![text(name).size(13).font(Font::MONOSPACE).color(t.foreground).width(Length::Fill), button(ui::label("Remove").size(12)).style(ui::danger).padding([4, 10]).on_press(Message::RemoveLayer(index))].spacing(8).align_y(Alignment::Center),
+                row![text(name).size(13).font(theme::mono()).color(t.foreground).width(Length::Fill), button(ui::label("Remove").size(12)).style(ui::danger).padding([4, 10]).on_press(Message::RemoveLayer(index))].spacing(8).align_y(Alignment::Center),
                 row![
                     text("Place").size(13).color(t.muted_foreground),
                     pick_list(corners, Some(Corner(layer.anchor)), move |corner: Corner| Message::LayerAnchor(index, corner.0)).text_size(13).padding(6),
@@ -729,7 +729,7 @@ fn color_row<'a>(name: &'a str, about: &'a str, written: String, shown: paperloo
     row![
         swatch,
         column![text(name.replace('_', " ")).size(13).color(t.foreground), text(about).size(11).color(t.muted_foreground)].spacing(1).width(Length::Fill),
-        text_input(&paperloom_theme::to_hex(shown), &written).on_input(on_input).padding(6).size(13).font(Font::MONOSPACE).width(Length::Fixed(130.0)),
+        text_input(&paperloom_theme::to_hex(shown), &written).on_input(on_input).padding(6).size(13).font(theme::mono()).width(Length::Fixed(130.0)),
     ]
     .spacing(10)
     .align_y(Alignment::Center)
@@ -738,7 +738,7 @@ fn color_row<'a>(name: &'a str, about: &'a str, written: String, shown: paperloo
 
 fn labelled_slider<'a>(label: &'a str, value: f32, range: std::ops::RangeInclusive<f32>, step: f32, on_change: impl Fn(f32) -> Message + 'a, shown: String, t: theme::Tokens) -> Element<'a, Message> {
     column![
-        row![text(label).size(13).color(t.foreground).width(Length::Fill), text(shown).size(13).font(Font::MONOSPACE).color(t.muted_foreground)].spacing(8),
+        row![text(label).size(13).color(t.foreground).width(Length::Fill), text(shown).size(13).font(theme::mono()).color(t.muted_foreground)].spacing(8),
         slider(range, value, on_change).step(step),
     ]
     .spacing(4)

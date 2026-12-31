@@ -1,0 +1,29 @@
+# The app window's renderer. It takes the place of iced's own software renderer
+# (see `[patch.crates-io]` in the workspace's Cargo.toml), which is why the
+# package carries that name and version: iced asks for them.
+[package]
+name = "iced_tiny_skia"
+version = "0.14.1"
+edition = "2021"
+license = "MIT"
+description = "Paperloom's renderer for iced: draws on the processor, only what changed."
+publish = false
+
+[features]
+default = ["x11", "wayland"]
+# iced asks for these; everything the app needs is always there.
+geometry = []
+image = []
+svg = []
+wayland = ["softbuffer/wayland", "softbuffer/wayland-dlopen"]
+x11 = ["softbuffer/x11", "softbuffer/x11-dlopen"]
+
+[dependencies]
+bytemuck = "1"
+cosmic-text = "0.15"
+iced_graphics = { version = "0.14", features = ["geometry", "image", "svg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+log = "0.4"
+rustc-hash = "2"
+softbuffer = { version = "0.4", default-features = false }
+tiny-skia = "0.11"

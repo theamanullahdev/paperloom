@@ -84,10 +84,14 @@ impl State {
         Task::none()
     }
 
+    /// Nothing came back the last time; `retry` is worth calling.
+    pub fn is_down(&self) -> bool {
+        matches!(self.status, Status::Failed(_) | Status::Ready { offline: true, .. })
+    }
+
     /// Tries again on its own every half minute while the network is down.
     pub fn retry(&mut self) -> Task<Message> {
-        let down = matches!(self.status, Status::Failed(_) | Status::Ready { offline: true, .. });
-        if down && self.asked.elapsed() > std::time::Duration::from_secs(30) {
+        if self.is_down() && self.asked.elapsed() > std::time::Duration::from_secs(30) {
             return self.update(Message::Load).0;
         }
         Task::none()

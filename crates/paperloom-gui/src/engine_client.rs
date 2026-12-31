@@ -8,6 +8,8 @@ use std::time::Duration;
 use paperloom_common::ipc::{self, Command};
 use paperloom_common::process;
 
+use crate::processes;
+
 #[derive(Debug)]
 pub enum Error {
     EngineNotFound,
@@ -74,10 +76,7 @@ pub fn quit_all() {
 /// Ends this copy's widgets process, if one runs. Settings are untouched, so
 /// `paperloom_common::widgets::start()` brings the same widgets back.
 pub fn end_widgets() {
-    let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let ended = own_processes(&system, "paperloom-widgets").into_iter().fold(false, |ended, process| process.kill() | ended);
-    if ended {
+    if end_all("paperloom-widgets") {
         std::thread::sleep(Duration::from_millis(300));
     }
 }
@@ -111,58 +110,36 @@ pub fn restart_engine() {
     let _ = spawn_engine();
 }
 
-/// The wallpaper engines that belong to *this* copy of Paperloom: the same
-/// program file (an upgraded one shows as "(deleted)") run by the same user,
-/// never a full-screen preview. Another install or profile on the machine is
-/// never touched.
-fn own_engines(system: &sysinfo::System) -> Vec<&sysinfo::Process> {
-    own_processes(system, "paperloom-engine")
+/// Running copies of one of *this* install's programs: the same program file
+/// (an upgraded one shows as "(deleted)") run by the same user, never a
+/// full-screen preview. Another install or profile on the machine is never touched.
+fn own(program: &str) -> Vec<processes::Running> {
+    let Some(program) = process::sibling_binary(program) else { return Vec::new() };
+    let mut running = processes::copies_of(&program);
+    // A preview, or the engine's own player, which ends with the engine.
+    running.retain(|running| !running.arguments.iter().any(|argument| argument == "--preview" || argument == "--player"));
+    running
 }
 
-/// The same, for any of Paperloom's own helper programs.
-fn own_processes<'a>(system: &'a sysinfo::System, program: &str) -> Vec<&'a sysinfo::Process> {
-    let Some(mine) = process::sibling_binary(program) else { return Vec::new() };
-    let me = sysinfo::get_current_pid().ok().and_then(|pid| system.process(pid)).and_then(|process| process.user_id());
-    system
-        .processes()
-        .values()
-        .filter(|process| process.exe().is_some_and(|exe| same_program(exe, &mine)))
-        .filter(|process| me.is_none() || process.user_id() == me)
-        // A preview, or the engine's own player, which ends with the engine.
-        .filter(|process| !process.cmd().iter().any(|arg| arg == "--preview" || arg == "--player"))
-        .filter(|process| process.pid().as_u32() != std::process::id())
-        .collect()
-}
-
-/// Whether two paths are the same program, ignoring the " (deleted)" Linux
-/// adds to a file that was replaced while it ran.
-fn same_program(running: &Path, installed: &Path) -> bool {
-    let running = running.to_string_lossy();
-    let running = running.strip_suffix(" (deleted)").unwrap_or(&running);
-    let installed = installed.to_string_lossy();
-    if cfg!(windows) {
-        running.eq_ignore_ascii_case(&installed)
-    } else {
-        running == installed
-    }
+/// Ends all of them. Were there any?
+fn end_all(program: &str) -> bool {
+    own(program).into_iter().fold(false, |ended, running| processes::end(running.pid) | ended)
 }
 
 /// At start-up: if this copy's wallpaper engines are piled up, or one that
 /// has been running a while never reported in (a stuck one from an older
 /// build), end them and start a single fresh one. Healthy setups are left alone.
 pub fn heal_engines() {
-    let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let engines = own_engines(&system);
+    let engines = own("paperloom-engine");
     if engines.is_empty() {
         return;
     }
     // Only judge engines that have had time to report their status.
-    if engines.iter().any(|process| process.run_time() < 20) {
+    if engines.iter().any(|engine| engine.running_for < Duration::from_secs(20)) {
         return;
     }
     let reported = paperloom_common::EngineState::load().engine.pid;
-    let healthy = engines.len() == 1 && engines[0].pid().as_u32() == reported;
+    let healthy = engines.len() == 1 && engines[0].pid == reported;
     if !healthy {
         paperloom_common::log::warn(&format!("{} wallpaper engine(s) running, none reporting in; restarting one", engines.len()));
         end_stale_engines();
@@ -172,10 +149,7 @@ pub fn heal_engines() {
 
 /// Ends every wallpaper engine of this copy still running.
 fn end_stale_engines() {
-    let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let ended = own_engines(&system).into_iter().fold(false, |ended, process| process.kill() | ended);
-    if ended {
+    if end_all("paperloom-engine") {
         std::thread::sleep(Duration::from_millis(400));
     }
 }
@@ -301,23 +275,4 @@ fn spawn_engine() -> Result<std::process::Child, Error> {
     command.arg("--on-demand");
     process::hide_console(&mut command);
     command.spawn().map_err(Error::Io)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_upgraded_engine_is_still_the_same_program() {
-        let installed = Path::new("/usr/bin/paperloom-engine");
-        assert!(same_program(Path::new("/usr/bin/paperloom-engine"), installed));
-        assert!(same_program(Path::new("/usr/bin/paperloom-engine (deleted)"), installed));
-    }
-
-    #[test]
-    fn another_install_is_not_ours() {
-        let installed = Path::new("/usr/bin/paperloom-engine");
-        assert!(!same_program(Path::new("/opt/other/paperloom-engine"), installed));
-        assert!(!same_program(Path::new("/media/x/target/debug/paperloom-engine"), installed));
-    }
 }

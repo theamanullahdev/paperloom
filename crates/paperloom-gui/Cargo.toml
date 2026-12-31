@@ -8,13 +8,11 @@ homepage = "https://github.com/theamanullahdev/paperloom"
 authors = ["Amanullah Behlim <theamanullahdev@gmail.com>"]
 
 [dependencies]
-# "tokio": iced's default executor backend (thread-pool) has no timer
-# support at all (`iced::time::every` doesn't exist without it) — needed
-# to drive the settings-page highlight animation's frame ticks.
-iced = { version = "0.14", features = ["tokio", "svg", "image", "canvas"] }
-# Per-process CPU, memory and disk I/O for the Usage page (works on Linux,
-# Windows and macOS). No default features: no rayon, only what is read.
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+# "tiny-skia" is our own renderer (crates/paperloom-paint): no graphics card.
+# "thread-pool" only because iced asks for one of its own runners: the one in
+# use is `background.rs`, a single thread, and the pool never starts.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "canvas"] }
+paint = { package = "iced_tiny_skia", path = "../paperloom-paint" }
 rfd = "0.17"
 paperloom-common = { path = "../paperloom-common" }
 paperloom-skin = { path = "../paperloom-skin" }
@@ -29,6 +27,14 @@ flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 paperloom-fetch = { path = "../paperloom-fetch" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# What Paperloom's processes use (the Usage page). Linux reads `/proc` itself.
+# No default features: no rayon, only what is read.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
 # cargo-deb reads this to build a .deb package containing both binaries —
 # `cargo deb -p paperloom-gui` from the workspace root (see README). Not

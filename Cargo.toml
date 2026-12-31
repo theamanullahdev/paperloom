@@ -9,6 +9,7 @@ members = [
     "crates/paperloom-fetch",
     "crates/paperloom-mcp",
     "crates/paperloom-theme",
+    "crates/paperloom-paint",
 ]
 
 [workspace.package]
@@ -21,3 +22,7 @@ license = "GPL-3.0-or-later"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# The app window is drawn by our own renderer instead of iced's.
+[patch.crates-io]
+iced_tiny_skia = { path = "crates/paperloom-paint" }

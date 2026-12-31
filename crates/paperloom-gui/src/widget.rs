@@ -7,16 +7,16 @@
 //! own light/dark preference. It closes on Esc, when it loses focus, or
 //! when the tray icon is clicked again.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::StreamExt;
 use iced::widget::{button, column, container, image, row, svg, text, toggler, Space};
 use iced::{Alignment, Background, Border, Element, Length, Point, Shadow, Size, Subscription, Task, Theme};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 use paperloom_common::ipc::{self, Command};
 use paperloom_common::{EngineState, Library, Settings};
 
+use crate::processes::{self, Process};
 use crate::{icons, theme};
 
 const WIDTH: f32 = 360.0;
@@ -62,6 +62,7 @@ pub fn run(at: Option<(i32, i32)>) -> iced::Result {
     let _ = PLACEMENT.set(placed);
     iced::application(Widget::new, Widget::update, Widget::view)
         .title("Paperloom")
+        .executor::<crate::background::Background>()
         .theme(Widget::theme)
         .style(|_widget, theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: theme.palette().text })
         .subscription(Widget::subscription)
@@ -75,7 +76,7 @@ pub fn run(at: Option<(i32, i32)>) -> iced::Result {
             transparent: true,
             resizable: false,
             level: iced::window::Level::AlwaysOnTop,
-            icon: iced::window::icon::from_file_data(include_bytes!("../assets/icon-256.png"), None).ok(),
+            icon: crate::window_icon(),
             ..Default::default()
         })
         .run()
@@ -203,10 +204,10 @@ struct Widget {
     state: EngineState,
     library: Library,
     engine_running: bool,
-    system: System,
+    /// The engine's processor time at the last look, and when that was.
+    engine_time: Option<(f64, Instant)>,
     engine_cpu: f32,
     engine_memory: u64,
-    cores: f32,
     /// Becomes true once the window has really been focused; only losing
     /// focus after that closes it (a window manager that never focuses it
     /// must not make it close itself).
@@ -219,6 +220,7 @@ struct Widget {
 enum Message {
     Tick,
     SystemTheme(iced::theme::Mode),
+    FontLoaded,
     TogglePause,
     Stop,
     Shuffle,
@@ -237,17 +239,18 @@ enum Message {
 
 impl Widget {
     fn new() -> (Self, Task<Message>) {
+        let settings = paperloom_common::load();
+        let (system_theme, look) = crate::system_theme::at_start(settings.theme == paperloom_common::ThemeMode::System);
         let mut widget = Self {
             desktop_widgets: paperloom_common::widgets::Widgets::load().enabled,
-            settings: paperloom_common::load(),
-            system_theme: iced::theme::Mode::None,
+            settings,
+            system_theme,
             state: EngineState::load(),
             library: Library::load(),
             engine_running: false,
-            system: System::new(),
+            engine_time: None,
             engine_cpu: 0.0,
             engine_memory: 0,
-            cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
             was_focused: false,
             desktop: None,
         };
@@ -256,7 +259,7 @@ impl Widget {
         }
         widget.refresh();
         let focus = iced::window::oldest().and_then(iced::window::gain_focus);
-        (widget, Task::batch([iced::system::theme().map(Message::SystemTheme), focus]))
+        (widget, Task::batch([look.map(Message::SystemTheme), focus]))
     }
 
     fn theme(&self) -> Theme {
@@ -272,8 +275,9 @@ impl Widget {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
-            iced::system::theme_changes().map(Message::SystemTheme),
+            crate::background::every(Duration::from_secs(1)).map(|_| Message::Tick),
+            crate::system_theme::watch(self.settings.theme == paperloom_common::ThemeMode::System).map(Message::SystemTheme),
+            if paint::fonts::are_here() { Subscription::none() } else { crate::background::when(paint::fonts::arrived).map(|()| Message::FontLoaded) },
             iced::event::listen_with(|event, _status, _window| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => Some(Message::Close),
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::FocusGained),
@@ -289,29 +293,27 @@ impl Widget {
     /// Reads the engine's published state and its own CPU/memory.
     fn refresh(&mut self) {
         self.state = EngineState::load();
-        self.system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cpu().with_memory());
-        let engine = self.system.processes().values().find(|process| {
-            process.thread_kind().is_none() && process.name().to_string_lossy().to_lowercase().starts_with("paperloom-engin")
-        });
-        match engine {
-            // A stopped engine stays up only for the tray icon: nothing is playing.
-            Some(process) if self.state.current_wallpaper.is_some() => {
-                self.engine_running = true;
-                self.engine_cpu = process.cpu_usage() / self.cores;
-                self.engine_memory = paperloom_common::memory::of(process.pid().as_u32(), process.memory());
-            }
-            _ => {
-                self.engine_running = false;
-                self.engine_cpu = 0.0;
-                self.engine_memory = 0;
-            }
+        let engine: Vec<Process> = processes::paperloom().into_iter().filter(Process::is_engine).collect();
+        // A stopped engine stays up only for the tray icon: nothing is playing.
+        self.engine_running = !engine.is_empty() && self.state.current_wallpaper.is_some();
+        if !self.engine_running {
+            (self.engine_cpu, self.engine_memory, self.engine_time) = (0.0, 0, None);
+            return;
         }
+        let now = (engine.iter().map(|process| process.cpu).sum::<f64>(), Instant::now());
+        if let Some((time, at)) = self.engine_time.replace(now) {
+            // Less than before: its player was replaced by a new one, which starts at zero.
+            self.engine_cpu = ((now.0 - time).max(0.0) / (now.1 - at).as_secs_f64().max(0.2)) as f32 / processes::cores() * 100.0;
+        }
+        self.engine_memory = engine.iter().map(|process| process.memory).sum();
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => self.refresh(),
             Message::SystemTheme(mode) => self.system_theme = mode,
+            // Text is laid out again after any message.
+            Message::FontLoaded => {}
             Message::TogglePause => {
                 let command = if self.state.user_paused { Command::Resume } else { Command::Pause };
                 let _ = ipc::send(&command);

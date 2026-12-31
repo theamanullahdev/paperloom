@@ -209,7 +209,7 @@ impl State {
     /// fading in, so idling on this page (the common case) costs nothing.
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            if self.highlight_fade.is_animating(Instant::now()) { iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick) } else { Subscription::none() },
+            if self.highlight_fade.is_animating(Instant::now()) { crate::background::every(Duration::from_millis(16)).map(|_| Message::Tick) } else { Subscription::none() },
             // Only while the shortcut dialog is open: every key press goes to it.
             if self.capture.is_some() { iced::event::listen_with(key_events) } else { Subscription::none() },
         ])

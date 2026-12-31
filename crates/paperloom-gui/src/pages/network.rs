@@ -76,6 +76,11 @@ impl Meter {
         self.samples.push_back(self.smoothed);
     }
 
+    /// Something was coming in at the last sample.
+    pub fn is_moving(&self) -> bool {
+        self.smoothed > 0.0
+    }
+
     /// Once, when the page first opens: puts the recorder's recent history
     /// in front of the live samples so the graph isn't empty. The recorder's
     /// readings are 2 s apart, so each is repeated to match the half-second

@@ -1,20 +1,19 @@
 //! Usage: what Paperloom is costing right now — CPU, memory, disk I/O and
 //! network, for the app and for the wallpaper engine — plus the same
-//! storage breakdown the Settings dashboard shows. Tiles refresh once a
-//! second while this page is open; the graphs come from the small recorder
-//! in `telemetry.rs`, so they are already filled on arrival.
+//! storage breakdown the Settings dashboard shows. Everything refreshes once
+//! a second while this page is open; the numbers come from `telemetry.rs`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iced::widget::{button, column, container, row, text, Space};
-use iced::{Background, Border, Color, Element, Length, Subscription, Task};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use iced::{Background, Border, Color, Element, Length, Subscription};
 
 use paperloom_common::Settings;
 
 use super::charts::{line_chart, Series, Unit};
 use super::settings::{bytes, storage_chart, tile_style, Stats};
-use crate::telemetry::{History, WINDOW};
+use crate::processes::Process;
+use crate::telemetry::{total, History, Recorder, Row, WINDOW};
 use crate::theme;
 
 
@@ -33,153 +32,58 @@ enum Kind {
     Optimizer,
 }
 
-struct Row {
-    kind: Kind,
-    name: String,
-    pid: u32,
-    /// Percent of the whole CPU (all cores), like Task Manager.
-    cpu: f32,
-    /// Only this process's own memory (the headline); `resident` also counts shared libraries.
-    memory: u64,
-    resident: u64,
-    read_per_second: u64,
-    write_per_second: u64,
-    run_time: u64,
+fn kind(row: &Row) -> Kind {
+    if row.process.pid == std::process::id() {
+        Kind::App
+    } else if row.process.is_engine() {
+        Kind::Engine
+    } else if row.process.is_paperloom() {
+        Kind::Helper
+    } else {
+        Kind::Optimizer
+    }
 }
 
 pub struct State {
-    system: System,
-    cores: f32,
-    rows: Vec<Row>,
-    last_sample: Instant,
-    last_network_total: u64,
-    network_rate: f32,
     stats: Option<Stats>,
-    /// Whole-machine numbers, shown only as a small line for context —
-    /// the page is about what Paperloom itself uses.
-    system_cpu: f32,
-    system_memory_used: u64,
-    system_memory_total: u64,
 }
 
 impl State {
     pub fn new() -> Self {
-        Self {
-            system: System::new(),
-            cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
-            rows: Vec::new(),
-            last_sample: Instant::now(),
-            last_network_total: paperloom_fetch::bytes_received(),
-            network_rate: 0.0,
-            stats: None,
-            system_cpu: 0.0,
-            system_memory_used: 0,
-            system_memory_total: 0,
-        }
+        Self { stats: None }
     }
 
-    /// Called when the page opens: takes a first reading (CPU needs two to
-    /// mean anything) and measures the folders' sizes once.
+    /// Called when the page opens (`Message`s are handled by the app): measures the folders' sizes once.
     pub fn open(&mut self, library: &paperloom_common::Library) {
         self.stats = Some(Stats::gather(library));
-        self.sample();
     }
 
     pub fn subscription(&self, active: bool) -> Subscription<Message> {
         if active {
-            iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+            crate::background::every(Duration::from_secs(1)).map(|_| Message::Tick)
         } else {
             Subscription::none()
         }
-    }
-
-    /// `Message::Back` is handled by the app (it owns navigation).
-    pub fn update(&mut self, message: Message) -> Task<Message> {
-        if let Message::Tick = message {
-            self.sample();
-        }
-        Task::none()
-    }
-
-    fn sample(&mut self) {
-        let elapsed = self.last_sample.elapsed().as_secs_f32().max(0.2);
-        self.last_sample = Instant::now();
-
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage(),
-        );
-
-        self.system.refresh_cpu_usage();
-        self.system.refresh_memory();
-        self.system_cpu = self.system.global_cpu_usage();
-        self.system_memory_used = self.system.used_memory();
-        self.system_memory_total = self.system.total_memory();
-
-        let me = Pid::from_u32(std::process::id());
-        let mut rows = Vec::new();
-        for (pid, process) in self.system.processes() {
-            // On Linux every thread is listed as its own "process" with the
-            // same memory as its parent — counting them overstated memory
-            // several times over.
-            if process.thread_kind().is_some() {
-                continue;
-            }
-            let name = process.name().to_string_lossy().to_string();
-            let lower = name.to_lowercase();
-            let kind = if *pid == me {
-                Kind::App
-            } else if lower.starts_with("paperloom-engin") {
-                Kind::Engine
-            } else if lower.starts_with("ffmpeg") && process.parent().is_some_and(|parent| self.is_ours(parent)) {
-                Kind::Optimizer
-            } else if lower.starts_with("paperloom") {
-                Kind::Helper
-            } else {
-                continue;
-            };
-            let disk = process.disk_usage();
-            rows.push(Row {
-                kind,
-                name,
-                pid: pid.as_u32(),
-                cpu: process.cpu_usage() / self.cores,
-                memory: paperloom_common::memory::of(pid.as_u32(), process.memory()),
-                resident: process.memory(),
-                read_per_second: (disk.read_bytes as f32 / elapsed) as u64,
-                write_per_second: (disk.written_bytes as f32 / elapsed) as u64,
-                run_time: process.run_time(),
-            });
-        }
-        rows.sort_by_key(|row| (row.kind as u8, row.pid));
-
-        let total = paperloom_fetch::bytes_received();
-        self.network_rate = total.saturating_sub(self.last_network_total) as f32 / elapsed;
-        self.last_network_total = total;
-
-        self.rows = rows;
-    }
-
-    /// Whether `pid` is a Paperloom process (used to find ffmpeg children).
-    fn is_ours(&self, pid: Pid) -> bool {
-        self.system.process(pid).is_some_and(|process| process.name().to_string_lossy().to_lowercase().starts_with("paperloom"))
     }
 
     pub fn header<'a>(&'a self) -> Element<'a, Message> {
         button(crate::ui::label("Back to Settings")).style(crate::ui::secondary).on_press(Message::Back).into()
     }
 
-    pub fn body<'a>(&'a self, _settings: &'a Settings, t: theme::Tokens, history: &'a History) -> Element<'a, Message> {
-        let total_of = |kinds: &[Kind], value: fn(&Row) -> f32| -> f32 { self.rows.iter().filter(|row| kinds.contains(&row.kind)).map(value).sum() };
+    pub fn body<'a>(&'a self, _settings: &'a Settings, t: theme::Tokens, recorder: &'a Recorder) -> Element<'a, Message> {
+        let history = &recorder.history;
+        let mut rows: Vec<&Row> = recorder.rows.iter().collect();
+        rows.sort_by_key(|row| (kind(row) as u8, row.process.pid));
+        let total_of = |kinds: &[Kind], value: fn(&Row) -> f32| -> f32 { total(rows.iter().filter(|row| kinds.contains(&kind(row))).map(|row| value(row))) };
         let all = [Kind::App, Kind::Engine, Kind::Helper];
         let cpu = total_of(&all, |row| row.cpu);
-        let memory = total_of(&all, |row| row.memory as f32) as u64;
-        let read = total_of(&all, |row| row.read_per_second as f32) as u64;
-        let write = total_of(&all, |row| row.write_per_second as f32) as u64;
-        let engine = self.rows.iter().find(|row| row.kind == Kind::Engine);
+        let memory = total_of(&all, |row| row.process.memory as f32) as u64;
+        let read = total_of(&all, |row| row.read) as u64;
+        let write = total_of(&all, |row| row.written) as u64;
+        let engine_memory = total_of(&[Kind::Engine], |row| row.process.memory as f32) as u64;
+        let engine_up = rows.iter().filter(|row| kind(row) == Kind::Engine).map(|row| row.process.running_for.as_secs()).max();
 
-        let optimizer_memory = total_of(&[Kind::Optimizer], |row| row.memory as f32) as u64;
+        let optimizer_memory = total_of(&[Kind::Optimizer], |row| row.process.memory as f32) as u64;
         let optimizing_note = if optimizer_memory > 0 { format!(" · plus {} while optimizing", bytes(optimizer_memory)) } else { String::new() };
         let tile = |label: &'static str, value: String, note: String| -> Element<'a, Message> {
             container(
@@ -204,18 +108,18 @@ impl State {
             tile(
                 "Paperloom memory",
                 bytes(memory),
-                match engine {
-                    Some(engine) => format!("app {} · wallpaper {}", bytes(total_of(&[Kind::App, Kind::Helper], |row| row.memory as f32) as u64), bytes(engine.memory)),
+                match engine_up {
+                    Some(_) => format!("app {} · wallpaper {}", bytes(total_of(&[Kind::App, Kind::Helper], |row| row.process.memory as f32) as u64), bytes(engine_memory)),
                     None => "no wallpaper running".to_string(),
                 } + &optimizing_note,
             ),
-            tile("With shared libraries", bytes(total_of(&all, |row| row.resident as f32) as u64), "what Task Manager lists; system libraries counted in every program".into()),
-            tile("Paperloom network", rate(self.network_rate), "downloaded by Paperloom".into()),
+            tile("With shared libraries", bytes(total_of(&all, |row| row.process.resident as f32) as u64), "what Task Manager lists; system libraries counted in every program".into()),
+            tile("Paperloom network", rate(recorder.network), "downloaded by Paperloom".into()),
             tile("Paperloom disk", format!("{} read", rate(read as f32)), format!("{} write", rate(write as f32))),
             tile(
                 "Wallpaper",
-                if engine.is_some() { "Running".into() } else { "Not running".into() },
-                engine.map_or("start one from the Library".into(), |engine| format!("up {}", uptime(engine.run_time))),
+                if engine_up.is_some() { "Running".into() } else { "Not running".into() },
+                engine_up.map_or("start one from the Library".into(), |seconds| format!("up {}", uptime(seconds))),
             ),
         ]
         .spacing(12)
@@ -276,7 +180,7 @@ impl State {
             t,
         );
 
-        let table = self.process_table(t);
+        let table = process_table(&rows, t);
         let storage: Element<'a, Message> = match &self.stats {
             Some(stats) => storage_chart(stats, t),
             None => Space::new().into(),
@@ -284,58 +188,62 @@ impl State {
 
         let system_line = text(format!(
             "For context — your whole computer right now: CPU {:.0}% · memory {} of {}. Everything above is only Paperloom.",
-            self.system_cpu,
-            bytes(self.system_memory_used),
-            bytes(self.system_memory_total),
+            recorder.machine.cpu,
+            bytes(recorder.machine.memory_used),
+            bytes(recorder.machine.memory_total),
         ))
         .size(12)
         .color(t.muted_foreground);
 
         crate::ui::scroll_page(column![tiles, system_line, graph_grid([cpu_chart, memory_chart, network_chart, disk_chart]), table, storage].spacing(16)).into()
     }
+}
 
-    fn process_table<'a>(&'a self, t: theme::Tokens) -> Element<'a, Message> {
-        let cell = |content: String, width: f32, color: Color| text(content).size(12).color(color).width(Length::Fixed(width));
-        let head = row![
-            cell("Process".into(), 190.0, t.muted_foreground),
-            cell("PID".into(), 70.0, t.muted_foreground),
-            cell("CPU".into(), 70.0, t.muted_foreground),
-            cell("Memory".into(), 90.0, t.muted_foreground),
-            cell("With shared".into(), 90.0, t.muted_foreground),
-            cell("Read/s".into(), 90.0, t.muted_foreground),
-            cell("Write/s".into(), 90.0, t.muted_foreground),
-            cell("Running".into(), 90.0, t.muted_foreground),
-        ]
-        .spacing(8);
+fn process_table<'a>(rows: &[&'a Row], t: theme::Tokens) -> Element<'a, Message> {
+    let cell = |content: String, width: f32, color: Color| text(content).size(12).color(color).width(Length::Fixed(width));
+    let head = row![
+        cell("Process".into(), 190.0, t.muted_foreground),
+        cell("PID".into(), 70.0, t.muted_foreground),
+        cell("CPU".into(), 70.0, t.muted_foreground),
+        cell("Memory".into(), 90.0, t.muted_foreground),
+        cell("With shared".into(), 90.0, t.muted_foreground),
+        cell("Read/s".into(), 90.0, t.muted_foreground),
+        cell("Write/s".into(), 90.0, t.muted_foreground),
+        cell("Running".into(), 90.0, t.muted_foreground),
+    ]
+    .spacing(8);
 
-        let mut table = column![text("Paperloom processes").font(theme::body_font()).size(15).color(t.foreground), head].spacing(8);
-        if self.rows.is_empty() {
-            table = table.push(text("Reading…").size(12).color(t.muted_foreground));
-        }
-        for row_data in &self.rows {
-            let label = match row_data.kind {
-                Kind::App => format!("{} (this window)", row_data.name),
-                Kind::Engine => format!("{} (wallpaper)", row_data.name),
-                Kind::Helper if row_data.name.to_lowercase().starts_with("paperloom-widget") => format!("{} (widgets)", row_data.name),
-                Kind::Optimizer => format!("{} (optimizing your library, temporary)", row_data.name),
-                Kind::Helper => row_data.name.clone(),
-            };
-            table = table.push(
-                row![
-                    cell(label, 190.0, t.foreground),
-                    cell(row_data.pid.to_string(), 70.0, t.foreground),
-                    cell(format!("{:.1}%", row_data.cpu), 70.0, t.foreground),
-                    cell(bytes(row_data.memory), 90.0, t.foreground),
-                    cell(bytes(row_data.resident), 90.0, t.muted_foreground),
-                    cell(rate(row_data.read_per_second as f32), 90.0, t.foreground),
-                    cell(rate(row_data.write_per_second as f32), 90.0, t.foreground),
-                    cell(uptime(row_data.run_time), 90.0, t.foreground),
-                ]
-                .spacing(8),
-            );
-        }
-        container(table.spacing(6)).padding(16).width(Length::Fill).style(move |_theme| tile_style(t)).into()
+    let mut table = column![text("Paperloom processes").font(theme::body_font()).size(15).color(t.foreground), head].spacing(8);
+    if rows.is_empty() {
+        table = table.push(text("Reading…").size(12).color(t.muted_foreground));
     }
+    let engines: Vec<u32> = rows.iter().filter(|row| kind(row) == Kind::Engine).map(|row| row.process.pid).collect();
+    for row in rows {
+        let Process { pid, name, memory, resident, running_for, parent, .. } = &row.process;
+        let label = match kind(row) {
+            Kind::App => format!("{name} (this window)"),
+            Kind::Engine if engines.contains(parent) => format!("{name} (wallpaper, plays the video)"),
+            Kind::Engine => format!("{name} (wallpaper)"),
+            // Linux cuts names off at 15 letters.
+            Kind::Helper if name.to_lowercase().starts_with("paperloom-widge") => format!("{name} (widgets)"),
+            Kind::Helper => name.clone(),
+            Kind::Optimizer => format!("{name} (optimizing your library, temporary)"),
+        };
+        table = table.push(
+            row![
+                cell(label, 190.0, t.foreground),
+                cell(pid.to_string(), 70.0, t.foreground),
+                cell(format!("{:.1}%", row.cpu), 70.0, t.foreground),
+                cell(bytes(*memory), 90.0, t.foreground),
+                cell(bytes(*resident), 90.0, t.muted_foreground),
+                cell(rate(row.read), 90.0, t.foreground),
+                cell(rate(row.written), 90.0, t.foreground),
+                cell(uptime(running_for.as_secs()), 90.0, t.foreground),
+            ]
+            .spacing(8),
+        );
+    }
+    container(table.spacing(6)).padding(16).width(Length::Fill).style(move |_theme| tile_style(t)).into()
 }
 
 fn rate(bytes_per_second: f32) -> String {

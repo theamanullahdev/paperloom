@@ -227,6 +227,29 @@ pub struct State {
     wallpaper: Option<std::path::PathBuf>,
 }
 
+/// What these pages show that changes without anyone touching them.
+#[derive(Clone, PartialEq)]
+struct Seen {
+    running: bool,
+    /// When the widgets process and the engine last wrote what they are doing.
+    status: Option<std::time::SystemTime>,
+    engine: Option<std::time::SystemTime>,
+    /// The clocks in the previews show the real time.
+    minute: u64,
+}
+
+impl Seen {
+    fn look() -> Self {
+        let written = |path: std::path::PathBuf| std::fs::metadata(path).and_then(|about| about.modified()).ok();
+        Self {
+            running: widgets::is_running(),
+            status: written(paperloom_common::widgets_status()),
+            engine: written(paperloom_common::state_file()),
+            minute: paperloom_common::log::now_unix() / 60,
+        }
+    }
+}
+
 /// Which sub-page the widgets body shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -293,11 +316,14 @@ impl State {
     }
 
     pub fn subscription(&self, active: bool) -> Subscription<Message> {
-        if active {
-            iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)
-        } else {
-            Subscription::none()
+        if !active {
+            return Subscription::none();
         }
+        let waiting = (self.tab == BrowseTab::Online && self.online.is_down()) || (self.stacks_tab == BrowseTab::Online && self.stacks_online.is_down());
+        Subscription::batch([
+            crate::background::changes(Duration::from_secs(2), Seen::look).map(|_| Message::Tick),
+            if waiting { crate::background::every(Duration::from_secs(5)).map(|_| Message::Tick) } else { Subscription::none() },
+        ])
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {

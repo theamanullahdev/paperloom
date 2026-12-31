@@ -64,6 +64,11 @@ impl State {
         self.meter.seed(history);
     }
 
+    /// The speed graph hasn't come to rest yet.
+    pub fn is_moving(&self) -> bool {
+        self.meter.is_moving()
+    }
+
     /// Runs a connection check when the page opens, if the last one is old.
     pub fn opened(&mut self) -> Task<Message> {
         if self.meter.needs_check() {

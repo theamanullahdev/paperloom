@@ -56,6 +56,14 @@ impl Message {
         }
     }
 
+    /// As it would arrive; for tests.
+    #[doc(hidden)]
+    pub fn made_up(kind: u8, member: &str, signature: &str, fill: impl FnOnce(&mut Writer)) -> Self {
+        let mut body = Writer::default();
+        fill(&mut body);
+        Self { kind, member: member.into(), signature: signature.into(), body: body.bytes, ..Self::default() }
+    }
+
     pub fn wants_reply(&self) -> bool {
         self.kind() == Kind::Call && !self.no_reply
     }
@@ -210,6 +218,11 @@ impl<'a> Reader<'a> {
             Value::Named(named) => Some(named),
             _ => None,
         }
+    }
+
+    /// A `v`: a value that says itself what it is.
+    pub fn any(&mut self) -> Option<Value<'a>> {
+        self.value("v", 0).map(|(value, _)| value)
     }
 
     /// One value of the first type in `signature`, and what is left of `signature` after it.

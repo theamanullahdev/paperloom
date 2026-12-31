@@ -123,12 +123,26 @@ pub fn family(name: &str) -> &'static str {
     kept
 }
 
+/// A font by its name. One that doesn't come with Paperloom is looked for on this computer.
+pub fn font(name: &str) -> Font {
+    if name != DEFAULT_BODY && name != DEFAULT_DISPLAY {
+        paint::fonts::need();
+    }
+    Font::with_name(family(name))
+}
+
+/// Every letter as wide as the next: for code, paths and logs. The computer's own.
+pub fn mono() -> Font {
+    paint::fonts::need();
+    Font::MONOSPACE
+}
+
 fn build(listed: Listed) -> Active {
     let theme = &listed.theme;
     let dir = listed.dir().map(PathBuf::from);
     let file = |relative: &str| dir.as_ref().map(|dir| dir.join(relative)).filter(|path| path.is_file());
     let (dark, light) = (theme.palette(true), theme.palette(false));
-    let font = |written: &str, default: &'static str| Font::with_name(if written.trim().is_empty() { default } else { family(written.trim()) });
+    let named = |written: &str, default: &str| font(if written.trim().is_empty() { default } else { written.trim() });
     let parts = theme
         .part
         .iter()
@@ -154,8 +168,8 @@ fn build(listed: Listed) -> Active {
         light_extra: (color(light.overlay), color(light.shadow)),
         shape: theme.shape.clamped(),
         layout: theme.layout.clamped(),
-        body: font(&theme.fonts.body, DEFAULT_BODY),
-        display: font(&theme.fonts.display, DEFAULT_DISPLAY),
+        body: named(&theme.fonts.body, DEFAULT_BODY),
+        display: named(&theme.fonts.display, DEFAULT_DISPLAY),
         body_family: if theme.fonts.body.trim().is_empty() { DEFAULT_BODY.to_string() } else { theme.fonts.body.trim().to_string() },
         parts,
         gradient: if gradient.len() >= 2 { gradient } else { Vec::new() },

@@ -7,7 +7,7 @@
 //! page starts and ends it and otherwise only reads `mcp.toml`.
 
 use iced::widget::{button, column, container, row, scrollable, text, toggler, Space};
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Task};
+use iced::{Alignment, Background, Border, Color, Element, Length, Task};
 
 use paperloom_common::mcp::{self, McpConfig};
 
@@ -281,7 +281,7 @@ impl State {
         if self.tab != Tab::Activity {
             bar = bar.push(button(ui::label(if self.copied { "Copied" } else { "Copy" }).size(13)).style(ui::primary).padding([7, 16]).on_press(Message::Copy(snippet.clone())));
         }
-        let code = container(scrollable(container(text(snippet).size(12).font(Font::MONOSPACE).color(t.foreground)).padding(14).width(Length::Fill)).height(Length::Fill))
+        let code = container(scrollable(container(text(snippet).size(12).font(theme::mono()).color(t.foreground)).padding(14).width(Length::Fill)).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_theme| container::Style { background: Some(Background::Color(t.background)), border: Border { color: t.border, width: 1.0, radius: crate::theme::radius_control().into() }, ..container::Style::default() });
@@ -304,7 +304,7 @@ fn note<'a>(content: &'a str, t: theme::Tokens) -> Element<'a, Message> {
 }
 
 fn fact<'a>(name: &'a str, value: String, t: theme::Tokens) -> Element<'a, Message> {
-    column![text(name).size(12).color(t.muted_foreground), text(value).size(13).font(Font::MONOSPACE).color(t.foreground)].spacing(2).into()
+    column![text(name).size(12).color(t.muted_foreground), text(value).size(13).font(theme::mono()).color(t.foreground)].spacing(2).into()
 }
 
 /// How an agent starts `paperloom-mcp` itself (stdin/stdout): the program

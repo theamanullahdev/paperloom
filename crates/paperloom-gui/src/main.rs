@@ -9,6 +9,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod background;
 mod cli;
 mod desktop_colors;
 mod engine_client;
@@ -19,6 +20,8 @@ mod link;
 mod lock_reset;
 mod optimizer;
 mod pages;
+mod processes;
+mod system_theme;
 mod search;
 mod telemetry;
 mod theme;
@@ -46,18 +49,15 @@ fn widgets_lines() -> Vec<String> {
 
 pub fn diagnostics_extra() -> Vec<(String, Vec<String>)> {
     let (kind, reason) = paperloom_fetch::update::InstallKind::detect_with_reason();
-    let mut system = sysinfo::System::new();
-    system.refresh_cpu_all();
-    system.refresh_memory();
-    let cpu = system.cpus().first().map(|cpu| cpu.brand().to_string()).unwrap_or_default();
+    let machine = processes::machine();
     let library = paperloom_common::Library::load();
     vec![
         ("Install".into(), vec![format!("kind: {} ({reason})", kind.label())]),
         (
             "Machine".into(),
             vec![
-                format!("cpu: {cpu} ({} logical cores)", std::thread::available_parallelism().map_or(0, |n| n.get())),
-                format!("memory: {} MB used of {} MB", system.used_memory() / 1_048_576, system.total_memory() / 1_048_576),
+                format!("cpu: {} ({} logical cores)", processes::processor_name(), processes::cores()),
+                format!("memory: {} MB used of {} MB", machine.memory_used / 1_048_576, machine.memory_total / 1_048_576),
             ],
         ),
         ("Widgets".into(), widgets_lines()),
@@ -73,6 +73,11 @@ pub fn diagnostics_extra() -> Vec<(String, Vec<String>)> {
 }
 
 pub fn main() -> iced::Result {
+    // SAFETY: nothing ran before this, so there is no other thread.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    unsafe {
+        paint::fonts::put_off();
+    }
     paperloom_common::log::init("gui");
     // Files an earlier small update moved aside are deleted now (they were in use then).
     std::thread::spawn(paperloom_fetch::delta::cleanup);
@@ -163,6 +168,7 @@ pub fn main() -> iced::Result {
 
     let mut application = iced::application(app::App::new, app::App::update, app::App::view)
         .title("Paperloom")
+        .executor::<background::Background>()
         .theme(app::App::theme)
         .subscription(app::App::subscription)
         .scale_factor(app::App::scale_factor)
@@ -179,14 +185,19 @@ pub fn main() -> iced::Result {
     application.run()
 }
 
-/// The window's own icon (title bar, Alt+Tab, Windows taskbar), and — on
-/// Linux — the application id the desktop matches against
-/// `paperloom.desktop` (`StartupWMClass`), which is what makes the panel
-/// show Paperloom's logo instead of a generic one.
+/// The window's own icon (title bar, Alt+Tab, Windows taskbar).
+fn window_icon() -> Option<iced::window::Icon> {
+    let icon = image::load_from_memory_with_format(include_bytes!("../assets/icon-256.png"), image::ImageFormat::Png).ok()?.into_rgba8();
+    let (width, height) = icon.dimensions();
+    iced::window::icon::from_rgba(icon.into_raw(), width, height).ok()
+}
+
+/// The window's icon, and — on Linux — the application id the desktop matches
+/// against `paperloom.desktop` (`StartupWMClass`), which is what makes the
+/// panel show Paperloom's logo instead of a generic one.
 fn window_settings() -> iced::window::Settings {
-    let icon = iced::window::icon::from_file_data(include_bytes!("../assets/icon-256.png"), None).ok();
     #[allow(unused_mut)]
-    let mut settings = iced::window::Settings { icon, min_size: Some(iced::Size::new(160.0, 160.0)), ..Default::default() };
+    let mut settings = iced::window::Settings { icon: window_icon(), min_size: Some(iced::Size::new(160.0, 160.0)), ..Default::default() };
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // Inside Flatpak the desktop file is named after the app id.

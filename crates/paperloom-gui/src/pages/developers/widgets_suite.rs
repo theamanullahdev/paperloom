@@ -205,20 +205,16 @@ pub fn run(progress: Progress) -> String {
     });
 
     report.step("it uses little of the computer (6 seconds measured)", || {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let pid = Pid::from_u32(Status::read().map_or(0, |status| status.pid));
-        let mut system = System::new();
-        let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-        let mut samples = Vec::new();
+        let pid = Status::read().map_or(0, |status| status.pid);
+        let look = || crate::processes::one(pid).filter(|process| process.is_paperloom()).ok_or("the process is gone");
+        let (before, started) = (look()?, Instant::now());
+        let mut memory = before.memory;
         for _ in 0..6 {
             std::thread::sleep(Duration::from_secs(1));
-            system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-            let process = system.process(pid).ok_or("the process is gone")?;
-            samples.push((process.cpu_usage(), process.memory()));
+            memory = memory.max(look()?.memory);
         }
-        let cpu = samples.iter().map(|sample| sample.0).sum::<f32>() / samples.len() as f32;
-        let memory = samples.iter().map(|sample| sample.1).max().unwrap_or(0) / 1_048_576;
+        let cpu = (look()?.cpu - before.cpu) / started.elapsed().as_secs_f64() * 100.0;
+        let memory = memory / 1_048_576;
         let line = format!("{cpu:.1}% of a processor core on average, {memory} MB of memory");
         if cpu > 25.0 || memory > 300 {
             Err(line)

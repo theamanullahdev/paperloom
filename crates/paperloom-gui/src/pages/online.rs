@@ -186,7 +186,7 @@ impl State {
     /// and reload as soon as the connection is back.
     pub fn subscription(&self, active: bool) -> Subscription<Message> {
         if active && !self.loading() && matches!(self.failure, Some(Failure::Offline)) {
-            iced::time::every(Duration::from_secs(4)).map(|_| Message::Recheck)
+            crate::background::every(Duration::from_secs(4)).map(|_| Message::Recheck)
         } else {
             Subscription::none()
         }

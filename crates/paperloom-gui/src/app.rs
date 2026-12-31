@@ -35,9 +35,7 @@ pub struct App {
     layer_frame: usize,
     /// When the active theme's file was last written (to notice an edit from outside).
     theme_stamp: Option<std::time::SystemTime>,
-    /// Counts `Record` ticks, for the things checked less often than that.
-    ticks: u32,
-    /// Short usage history so the graphs are already filled when opened.
+    /// What Paperloom uses, for the graphs.
     recorder: crate::telemetry::Recorder,
     /// Which sidebar groups are open (the tree is collapsible).
     expanded: HashSet<Group>,
@@ -132,7 +130,8 @@ pub enum Message {
     /// Fires while downloads are in flight: moves finished files into the
     /// library.
     DownloadsTick,
-    Record,
+    /// While MCP is on: its server, or a file it writes, isn't what it was.
+    AgentChanged(AgentSeen),
     SystemTheme(iced::theme::Mode),
     Escape,
     LockReset(crate::lock_reset::Message),
@@ -155,9 +154,11 @@ pub enum Message {
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
+        let settings = paperloom_common::load();
+        let (system_theme, look) = crate::system_theme::at_start(settings.theme == paperloom_common::ThemeMode::System);
         let mut app = Self {
             page: Page::Library,
-            settings: paperloom_common::load(),
+            settings,
             settings_page: settings::State::new(),
             library_page: library::State::new(),
             online_page: online::State::new(),
@@ -172,13 +173,12 @@ impl App {
             theme_trial: None,
             layer_frame: 0,
             theme_stamp: theme_stamp(&theme::active()),
-            ticks: 0,
             lock_reset: None,
             link: None,
             recorder: crate::telemetry::Recorder::new(),
             expanded: HashSet::from([Group::Library, Group::Online, Group::Settings]),
             online_stale: false,
-            system_theme: iced::theme::Mode::None,
+            system_theme,
             search: String::new(),
             search_open: false,
             menu_open: false,
@@ -199,6 +199,7 @@ impl App {
             }
             if page == Page::Usage {
                 app.usage_page.open(app.library_page.library());
+                app.recorder.open();
             }
             if page == Page::Developers {
                 let _ = app.developers_page.open();
@@ -233,7 +234,7 @@ impl App {
         // so it is already full by the time the tab is opened.
         let warm = app.online_page.ensure_loaded(&app.settings).map(Message::Online);
         let origins = app.library_page.find_origins(&app.settings).map(Message::Library);
-        (app, Task::batch([iced::system::theme().map(Message::SystemTheme), check, start, warm, share, origins, opened]))
+        (app, Task::batch([look.map(Message::SystemTheme), check, start, warm, share, origins, opened]))
     }
 
     fn effective_theme(&self) -> paperloom_common::ThemeMode {
@@ -241,11 +242,12 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.recorder.note();
         // Anything done outside the search box puts the search list away.
         if self.search_open
             && !matches!(
                 message,
-                Message::SearchChanged(_) | Message::SearchSubmitted | Message::SearchClosed | Message::SearchOnline(_) | Message::Record | Message::DownloadsTick | Message::SystemTheme(_) | Message::CheckReplaced
+                Message::SearchChanged(_) | Message::SearchSubmitted | Message::SearchClosed | Message::SearchOnline(_) | Message::AgentChanged(_) | Message::DownloadsTick | Message::SystemTheme(_) | Message::CheckReplaced
             )
         {
             self.search_open = false;
@@ -475,7 +477,10 @@ impl App {
                 Task::batch([task, self.update(Message::SwitchPage(Page::Widgets))])
             }
             Message::Widgets(msg) => self.widgets_page.update(msg).map(Message::Widgets),
-            Message::Usage(msg) => self.usage_page.update(msg).map(Message::Usage),
+            Message::Usage(usage::Message::Tick) => {
+                self.recorder.tick();
+                Task::none()
+            }
             Message::Settings(settings::Message::OpenUsage) => self.update(Message::SwitchPage(Page::Usage)),
             Message::ToggleMenu => {
                 self.menu_open = !self.menu_open;
@@ -509,6 +514,7 @@ impl App {
                 }
                 if page == Page::Usage {
                     self.usage_page.open(self.library_page.library());
+                    self.recorder.open();
                 }
                 if page == Page::Developers {
                     return self.developers_page.open().map(Message::Developers);
@@ -524,6 +530,7 @@ impl App {
                 }
                 if page == Page::Downloads {
                     self.downloads_page.set_hosts(crate::pages::network::hosts_for(&self.settings));
+                    self.recorder.note();
                     self.downloads_page.seed(&self.recorder.history.network);
                     return self.downloads_page.opened().map(Message::Downloads);
                 }
@@ -572,12 +579,11 @@ impl App {
                 self.system_theme = mode;
                 Task::none()
             }
-            Message::Record => {
-                self.recorder.tick();
-                self.ticks = self.ticks.wrapping_add(1);
-                // Only while MCP is switched on: an agent may have changed the
-                // library or a setting, so follow the files (two small reads),
-                // and now and then see that the server is still there.
+            Message::AgentChanged(seen) => {
+                if seen.running != self.mcp_page.running() {
+                    self.mcp_page.check();
+                }
+                // An agent may have changed the library or a setting: follow the files.
                 if self.mcp_page.running() {
                     self.library_page.sync_from_disk();
                     let saved = paperloom_common::load();
@@ -595,9 +601,6 @@ impl App {
                         let _ = theme::activate(&self.settings.app_theme);
                         self.appearance_page.refresh();
                         return self.load_theme_fonts();
-                    }
-                    if self.ticks.is_multiple_of(5) {
-                        self.mcp_page.check();
                     }
                 }
                 Task::none()
@@ -685,19 +688,21 @@ impl App {
     /// each delegates its own subscription so an idle page costs nothing.
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            iced::system::theme_changes().map(Message::SystemTheme),
+            crate::system_theme::watch(self.settings.theme == paperloom_common::ThemeMode::System).map(Message::SystemTheme),
+            if paint::fonts::are_here() { Subscription::none() } else { crate::background::when(paint::fonts::arrived).map(|()| Message::FontLoaded) },
             self.settings_page.subscription().map(Message::Settings),
             self.library_page.subscription(self.page == Page::Library).map(Message::Library),
             self.online_page.subscription(self.page == Page::Online).map(Message::Online),
             self.usage_page.subscription(self.page == Page::Usage).map(Message::Usage),
             self.widgets_page.subscription(matches!(self.page, Page::Widgets | Page::WidgetsBrowse | Page::WidgetsAdd | Page::WidgetsLayout | Page::WidgetsStacks)).map(Message::Widgets),
             self.developers_page.subscription(self.page == Page::Developers).map(Message::Developers),
-            iced::time::every(crate::telemetry::EVERY).map(|_| Message::Record),
+            // Only while MCP is switched on, and then only when something changed.
+            if self.mcp_page.running() { crate::background::changes(Duration::from_secs(2), AgentSeen::look).map(Message::AgentChanged) } else { Subscription::none() },
             // Only while "Keep this theme?" is counting down.
-            if self.theme_trial.is_some() { iced::time::every(Duration::from_secs(1)).map(|_| Message::TrialTick) } else { Subscription::none() },
+            if self.theme_trial.is_some() { crate::background::every(Duration::from_secs(1)).map(|_| Message::TrialTick) } else { Subscription::none() },
             // Only when the theme has an animated picture.
             match theme::active().animated() {
-                Some(fps) => iced::time::every(Duration::from_secs_f32(1.0 / fps)).map(|_| Message::LayerTick),
+                Some(fps) => crate::background::every(Duration::from_secs_f32(1.0 / fps)).map(|_| Message::LayerTick),
                 None => Subscription::none(),
             },
             Subscription::run(|| crate::instance::requests().map(Message::OtherLaunch)),
@@ -709,21 +714,21 @@ impl App {
                 iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
                 _ => None,
             }),
-            if self.online_page.queue().is_busy() || !self.online_page.queue().finished().is_empty() || self.page == Page::Downloads {
+            if self.online_page.queue().is_busy() || !self.online_page.queue().finished().is_empty() || (self.page == Page::Downloads && self.downloads_page.is_moving()) {
                 // Smoother progress while the Downloads page is open.
                 let period = if self.page == Page::Downloads { Duration::from_millis(300) } else { Duration::from_secs(1) };
-                iced::time::every(period).map(|_| Message::DownloadsTick)
+                crate::background::every(period).map(|_| Message::DownloadsTick)
             } else {
                 Subscription::none()
             },
             if self.updates_page.is_downloading() {
-                iced::time::every(Duration::from_millis(300)).map(|_| Message::Updates(updates::Message::Tick))
+                crate::background::every(Duration::from_millis(300)).map(|_| Message::Updates(updates::Message::Tick))
             } else {
                 Subscription::none()
             },
+            // Coming back to the window: `apt upgrade` may have replaced the program meanwhile.
             if cfg!(target_os = "linux") && !self.replaced {
-                // A `readlink` every few seconds: notices `apt upgrade`.
-                iced::time::every(Duration::from_secs(5)).map(|_| Message::CheckReplaced)
+                iced::event::listen_with(|event, _status, _window| matches!(event, iced::Event::Window(iced::window::Event::Focused)).then_some(Message::CheckReplaced))
             } else {
                 Subscription::none()
             },
@@ -833,7 +838,7 @@ impl App {
                 self.appearance_page.body(&self.settings, self.effective_theme() != paperloom_common::ThemeMode::Light, t).map(Message::Appearance),
             ),
             Page::Mcp => ("MCP", self.mcp_page.header().map(Message::Mcp), self.mcp_page.body(t).map(Message::Mcp)),
-            Page::Usage => ("Usage", self.usage_page.header().map(Message::Usage), self.usage_page.body(&self.settings, t, &self.recorder.history).map(Message::Usage)),
+            Page::Usage => ("Usage", self.usage_page.header().map(Message::Usage), self.usage_page.body(&self.settings, t, &self.recorder).map(Message::Usage)),
         };
 
         let search_box: Element<'_, Message> = if lay.search {
@@ -1416,6 +1421,32 @@ impl App {
 }
 
 /// When the theme's own file was last written (`None` for a built-in one).
+/// What an agent (through MCP) can change without this window knowing: its
+/// server ending, and the files it writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSeen {
+    running: bool,
+    written: [Option<std::time::SystemTime>; 3],
+}
+
+impl AgentSeen {
+    /// Runs on the background thread, every two seconds. Asking the server
+    /// itself takes a request, so that is done every fifth time.
+    fn look() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        static LOOKS: AtomicU32 = AtomicU32::new(0);
+        static RUNNING: AtomicBool = AtomicBool::new(true);
+        if LOOKS.fetch_add(1, Ordering::Relaxed) % 5 == 4 {
+            RUNNING.store(paperloom_common::mcp::is_running(), Ordering::Relaxed);
+        }
+        let written = |path: std::path::PathBuf| std::fs::metadata(path).and_then(|about| about.modified()).ok();
+        Self {
+            running: RUNNING.load(Ordering::Relaxed),
+            written: [written(paperloom_common::library_dir().join("library.toml")), written(paperloom_common::config_file()), theme_stamp(&theme::active())],
+        }
+    }
+}
+
 fn theme_stamp(active: &theme::Active) -> Option<std::time::SystemTime> {
     active.listed.dir().and_then(|dir| std::fs::metadata(dir.join("theme.toml")).ok()).and_then(|meta| meta.modified().ok())
 }

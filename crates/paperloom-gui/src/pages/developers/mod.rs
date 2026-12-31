@@ -11,7 +11,7 @@ mod widgets_suite;
 use std::time::Duration;
 
 use iced::widget::{button, column, container, row, scrollable, text, toggler, Space};
-use iced::{Alignment, Background, Border, Element, Font, Length, Subscription, Task};
+use iced::{Alignment, Background, Border, Element, Length, Subscription, Task};
 
 use paperloom_common::dev::DevSwitches;
 use paperloom_common::{log, EngineState, Settings};
@@ -157,16 +157,20 @@ impl State {
     }
 
     pub fn subscription(&self, active: bool) -> Subscription<Message> {
-        if active {
-            iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
-        } else {
+        let second = Duration::from_secs(1);
+        if !active {
             Subscription::none()
+        } else if self.test_running || self.widgets_running {
+            // A test reports line by line.
+            crate::background::every(second).map(|_| Message::Tick)
+        } else {
+            crate::background::changes(second, seen).map(|_| Message::Tick)
         }
     }
 
     fn sample(&mut self) {
         let state = EngineState::load();
-        self.engine_alive = state.engine.pid != 0 && pid_alive(state.engine.pid);
+        self.engine_alive = state.engine.pid != 0 && crate::processes::is_alive(state.engine.pid);
         self.engine = state.engine;
         self.user_paused = state.user_paused;
         self.auto_paused = state.auto_paused;
@@ -399,7 +403,7 @@ impl State {
         } else if self.test_running || !running.is_empty() {
             let mut list = column![].spacing(2);
             for line in running {
-                list = list.push(text(line).size(12).font(Font::MONOSPACE).color(t.foreground));
+                list = list.push(text(line).size(12).font(theme::mono()).color(t.foreground));
             }
             card(list.into(), t)
         } else {
@@ -433,7 +437,7 @@ impl State {
         } else {
             let mut list = column![].spacing(3);
             for result in self.results.iter().rev() {
-                list = list.push(text(result.clone()).size(12).font(Font::MONOSPACE).color(t.foreground));
+                list = list.push(text(result.clone()).size(12).font(theme::mono()).color(t.foreground));
             }
             list.into()
         };
@@ -534,7 +538,7 @@ impl State {
         let full_body: Element<'a, Message> = if !self.widgets_report.is_empty() {
             column![text(self.widgets_report.lines().nth(1).unwrap_or_default().to_string()).size(14).color(t.foreground), mono_box(&self.widgets_report, 520.0, t)].spacing(8).into()
         } else if self.widgets_running || !live.is_empty() {
-            column(live.into_iter().map(|line| text(line).size(12).font(Font::MONOSPACE).color(t.foreground).into())).spacing(2).into()
+            column(live.into_iter().map(|line| text(line).size(12).font(theme::mono()).color(t.foreground).into())).spacing(2).into()
         } else {
             Space::new().into()
         };
@@ -554,7 +558,7 @@ impl State {
         let results: Element<'a, Message> = if self.results.is_empty() {
             text("Results appear here.").size(12).color(t.muted_foreground).into()
         } else {
-            column(self.results.iter().rev().take(12).map(|result| text(result.clone()).size(12).font(Font::MONOSPACE).color(t.foreground).into())).spacing(3).into()
+            column(self.results.iter().rev().take(12).map(|result| text(result.clone()).size(12).font(theme::mono()).color(t.foreground).into())).spacing(3).into()
         };
         column![full, status_card, buttons, card(column![heading("Results", t), results].spacing(8).into(), t)].spacing(12).into()
     }
@@ -614,12 +618,13 @@ impl State {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut system = System::new();
-    let pid = Pid::from_u32(pid);
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-    system.process(pid).is_some_and(|process| process.name().to_string_lossy().to_lowercase().starts_with("paperloom"))
+/// What this page shows that changes on its own: the engine's state, how much
+/// is in the logs, and the minute (for "running for").
+fn seen() -> (EngineState, bool, u64, u64) {
+    let state = EngineState::load();
+    let alive = state.engine.pid != 0 && crate::processes::is_alive(state.engine.pid);
+    let logged = std::fs::read_dir(paperloom_common::logs_dir()).into_iter().flatten().flatten().filter_map(|file| Some(file.metadata().ok()?.len())).sum();
+    (state, alive, logged, log::now_unix() / 60)
 }
 
 fn format_duration(secs: u64) -> String {
@@ -652,7 +657,7 @@ fn card<'a>(content: Element<'a, Message>, t: theme::Tokens) -> Element<'a, Mess
 
 /// Selectable-looking monospace text in a fixed-height scroll box.
 fn mono_box<'a>(content: &str, height: f32, t: theme::Tokens) -> Element<'a, Message> {
-    container(scrollable(text(content.to_string()).size(12).font(Font::MONOSPACE).color(t.foreground)).width(Length::Fill).height(Length::Fixed(height)))
+    container(scrollable(text(content.to_string()).size(12).font(theme::mono()).color(t.foreground)).width(Length::Fill).height(Length::Fixed(height)))
         .padding(10)
         .width(Length::Fill)
         .style(move |_theme| container::Style {

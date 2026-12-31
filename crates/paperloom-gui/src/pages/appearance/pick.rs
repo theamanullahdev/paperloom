@@ -6,7 +6,7 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, column, container, row, scrollable, slider, text, text_input, Space};
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::{theme, ui};
 
@@ -176,7 +176,7 @@ impl ColourPicker {
             grid,
             row![
                 text("Or type it").size(12).color(t.muted_foreground),
-                text_input("#RRGGBB", &self.hex).on_input(move |written| wrap(Colour::Hex(written))).padding(6).size(13).font(Font::MONOSPACE).width(Length::Fixed(120.0)),
+                text_input("#RRGGBB", &self.hex).on_input(move |written| wrap(Colour::Hex(written))).padding(6).size(13).font(theme::mono()).width(Length::Fixed(120.0)),
                 text(if valid { "" } else { "not a colour yet" }).size(12).color(t.destructive),
             ]
             .spacing(8)
@@ -296,7 +296,7 @@ impl FontPicker {
                 for name in shown.iter().take(60) {
                     // The name in the normal font (symbol fonts have no readable
                     // name), and a sample in the typeface itself.
-                    let face = Font::with_name(theme::family(name));
+                    let face = theme::font(name);
                     list = list.push(
                         button(
                             row![text((*name).clone()).size(14).color(t.foreground).wrapping(text::Wrapping::None), Space::new().width(Length::Fill), text("Aa Bb 123").font(face).size(17).color(t.muted_foreground).wrapping(text::Wrapping::None)]

@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use iced::widget::image::Allocation;
 use iced::widget::{
     button, column, container, grid, image, mouse_area, row, scrollable, stack, svg, text, text_input, toggler, Space,
 };
@@ -86,12 +85,6 @@ pub struct State {
     hovered: Option<u64>,
     /// Frames elapsed since the hover began (see `ping_pong`).
     preview_tick: usize,
-    /// GPU-resident preview frames for the hovered wallpaper, by id. iced
-    /// uploads images to the GPU asynchronously, so a frame that has never
-    /// been drawn shows nothing for a frame or two — exactly the black
-    /// flicker when animating. Holding an `Allocation` per frame guarantees
-    /// it draws immediately; playback only starts once every frame is ready.
-    preview_cache: HashMap<u64, Vec<Option<Allocation>>>,
     /// The Stop button was clicked and the choice is showing.
     confirm_stop: bool,
     sort: Sort,
@@ -208,7 +201,6 @@ pub enum Message {
     PreviewTick,
     Hovered(u64),
     Unhovered(u64),
-    FrameAllocated { entry: u64, frame: usize, result: Result<Allocation, iced::widget::image::Error> },
 }
 
 impl State {
@@ -224,7 +216,6 @@ impl State {
             auto_open: None,
             hovered: None,
             preview_tick: 0,
-            preview_cache: HashMap::new(),
             confirm_stop: false,
             sort: Sort::default(),
             lock: paperloom_common::load().hidden_lock,
@@ -251,7 +242,6 @@ impl State {
         if on_disk != self.library {
             // `load` also makes preview frames for anything that lacks them.
             self.library = Library::load();
-            self.preview_cache.clear();
             self.hovered = None;
             self.queue_optimizations();
         }
@@ -277,16 +267,16 @@ impl State {
         let animating = self.hovered.is_some_and(|id| self.preview_ready(id));
         let optimizing = self.optimizer.busy();
         Subscription::batch([
-            if active && animating { iced::time::every(Duration::from_millis(100)).map(|_| Message::PreviewTick) } else { Subscription::none() },
+            if active && animating { crate::background::every(Duration::from_millis(100)).map(|_| Message::PreviewTick) } else { Subscription::none() },
             // Only while a wallpaper is being optimized (after an import).
-            if optimizing { iced::time::every(Duration::from_secs(1)).map(|_| Message::OptimizeTick) } else { Subscription::none() },
+            if optimizing { crate::background::every(Duration::from_secs(1)).map(|_| Message::OptimizeTick) } else { Subscription::none() },
             // Only for the second a sharp preview is fading in.
-            if self.sharp.values().any(Sharp::fading) { iced::time::every(Duration::from_millis(33)).map(|_| Message::FadeTick) } else { Subscription::none() },
+            if self.sharp.values().any(Sharp::fading) { crate::background::every(Duration::from_millis(33)).map(|_| Message::FadeTick) } else { Subscription::none() },
         ])
     }
 
     fn preview_ready(&self, id: u64) -> bool {
-        self.preview_cache.get(&id).is_some_and(|frames| frames.len() > 1 && frames.iter().all(Option::is_some))
+        self.library.entry(id).is_some_and(|entry| entry.preview_frames.len() > 1)
     }
 
     /// Reports a failed save; success clears nothing (other messages stay).
@@ -314,7 +304,6 @@ impl State {
                     }
                     let result = self.library.finish_optimize(id, outcome);
                     self.saved(result);
-                    self.preview_cache.remove(&id);
                 }
             }
             Message::ImportClicked => {
@@ -481,7 +470,6 @@ impl State {
             Message::ConfirmRemove(id) => {
                 self.actions = None;
                 self.hovered = None;
-                self.preview_cache.clear();
                 self.status = match self.library.remove(id) {
                     Ok(()) => None,
                     Err(err) => Some(format!("Couldn't remove that wallpaper: {err}")),
@@ -500,7 +488,6 @@ impl State {
                 }
                 super::selection::Outcome::Changed(note) => {
                     self.hovered = None;
-                    self.preview_cache.clear();
                     if note.is_some() {
                         self.status = note;
                     }
@@ -614,28 +601,10 @@ impl State {
                 // where the static image already was — no visible jump.
                 self.hovered = Some(id);
                 self.preview_tick = 0;
-                let Some(entry) = self.library.entry(id) else { return Task::none() };
-                if entry.preview_frames.len() > 1 && !self.preview_cache.contains_key(&id) {
-                    // Keep GPU memory bounded: only the hovered wallpaper
-                    // holds its frames.
-                    self.preview_cache.clear();
-                    self.preview_cache.insert(id, vec![None; entry.preview_frames.len()]);
-                    return Task::batch(entry.preview_frames.iter().enumerate().map(|(frame, path)| {
-                        iced::widget::image::allocate(image::Handle::from_path(path))
-                            .map(move |result| Message::FrameAllocated { entry: id, frame, result })
-                    }));
-                }
             }
             Message::Unhovered(id) => {
                 if self.hovered == Some(id) {
                     self.hovered = None;
-                }
-            }
-            Message::FrameAllocated { entry, frame, result } => {
-                if let (Ok(allocation), Some(frames)) = (result, self.preview_cache.get_mut(&entry)) {
-                    if let Some(slot) = frames.get_mut(frame) {
-                        *slot = Some(allocation);
-                    }
                 }
             }
         }
@@ -740,7 +709,6 @@ impl State {
         let task = self.share.update(message, &mut ctx);
         if status.is_some() {
             self.status = status;
-            self.preview_cache.clear();
         }
         task.map(Message::Share)
     }
@@ -776,7 +744,6 @@ impl State {
                 self.saved(result);
             }
         }
-        self.preview_cache.clear();
         self.queue_optimizations();
         self.status = if failed.is_empty() {
             None
@@ -790,7 +757,6 @@ impl State {
     /// Imports a finished online download, titled and tagged with its
     /// origin so the online browser can mark it "In library".
     pub fn import_downloaded(&mut self, settings: &Settings, job: &paperloom_fetch::Job) -> Result<(), String> {
-        self.preview_cache.clear();
         self.hovered = None;
         let result = self
             .library
@@ -1067,9 +1033,11 @@ impl State {
     /// The hover-animated poster for a wallpaper.
     fn poster<'a>(&self, entry: &'a LibraryEntry, t: theme::Tokens) -> Element<'a, Message> {
         let tick = if self.hovered == Some(entry.id) && self.preview_ready(entry.id) { self.preview_tick } else { 0 };
-        let frame = if tick == 0 { entry.thumbnail.as_ref() } else { entry.preview_frames.get(ping_pong(tick, entry.preview_frames.len())) };
-        match frame {
-            Some(path) => image(image::Handle::from_path(path)).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill).into(),
+        let filling = |path: &std::path::PathBuf| image(image::Handle::from_path(path)).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill);
+        match &entry.thumbnail {
+            Some(poster) if tick == 0 => filling(poster).into(),
+            // The poster stays underneath: a frame that is slow to read never leaves a hole.
+            Some(poster) => stack![filling(poster)].push(entry.preview_frames.get(ping_pong(tick, entry.preview_frames.len())).map(filling)).into(),
             None => container(svg(icons::film()).width(28).height(28).style(move |_theme, _status| svg::Style { color: Some(t.muted_foreground) }))
                 .center(Length::Fill)
                 .style(move |_theme| container::Style { background: Some(Background::Color(t.muted)), ..container::Style::default() })
