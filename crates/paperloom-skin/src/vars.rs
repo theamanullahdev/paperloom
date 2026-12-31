@@ -1,7 +1,6 @@
 //! The data a skin can show, by name. Text fills `{name}` in a string; numbers
 //! drive bars, rings and hands (a fraction 0–1, or an angle in degrees).
 
-use std::collections::HashMap;
 use std::fmt::Write;
 
 use chrono::format::{Item, StrftimeItems};
@@ -13,53 +12,54 @@ pub enum Value {
     Number(f32),
 }
 
+/// A couple of dozen at most, so a list is all it takes.
 #[derive(Debug, Clone, Default)]
-pub struct Vars(HashMap<String, Value>);
+pub struct Vars(Vec<(&'static str, Value)>);
 
 impl Vars {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn text(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.0.insert(name.to_string(), Value::Text(value.into()));
+    pub fn text(self, name: &'static str, value: impl Into<String>) -> Self {
+        self.with(name, Value::Text(value.into()))
+    }
+
+    pub fn number(self, name: &'static str, value: f32) -> Self {
+        self.with(name, Value::Number(value))
+    }
+
+    fn with(mut self, name: &'static str, value: Value) -> Self {
+        self.set(name, value);
         self
     }
 
-    pub fn number(mut self, name: &str, value: f32) -> Self {
-        self.0.insert(name.to_string(), Value::Number(value));
-        self
+    fn set(&mut self, name: &'static str, value: Value) {
+        match self.0.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, old)) => *old = value,
+            None => self.0.push((name, value)),
+        }
     }
 
-    /// The numbers it holds (what bars, rings and hands are drawn from).
-    pub fn numbers(&self) -> Vec<(String, f32)> {
-        let mut numbers: Vec<(String, f32)> = self.0.iter().filter_map(|(name, value)| if let Value::Number(number) = value { Some((name.clone(), *number)) } else { None }).collect();
-        numbers.sort_by(|a, b| a.0.cmp(&b.0));
-        numbers
-    }
-
-    /// Equal for equal contents: nothing to redraw when it hasn't changed.
-    pub fn fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut entries: Vec<_> = self.0.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for (name, value) in entries {
-            name.hash(&mut hasher);
-            match value {
-                Value::Text(text) => text.hash(&mut hasher),
-                Value::Number(number) => number.to_bits().hash(&mut hasher),
+    /// Changes the numbers it holds: `change` is told the name and the value.
+    pub fn each_number(&mut self, mut change: impl FnMut(&'static str, &mut f32)) {
+        for (name, value) in &mut self.0 {
+            if let Value::Number(number) = value {
+                change(name, number);
             }
         }
-        hasher.finish()
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0.iter().find(|(known, _)| *known == name).map(|(_, value)| value)
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.get(name).is_some()
     }
 
     pub fn get_number(&self, name: &str) -> f32 {
-        match self.0.get(name) {
+        match self.get(name) {
             Some(Value::Number(value)) => *value,
             Some(Value::Text(text)) => text.trim_end_matches('%').parse().unwrap_or(0.0),
             None => 0.0,
@@ -84,7 +84,7 @@ impl Vars {
                         rest = &rest[start + end + 1..];
                         continue;
                     }
-                    match self.0.get(name) {
+                    match self.get(name) {
                         Some(Value::Text(text)) => out.push_str(text),
                         Some(Value::Number(value)) if value.fract() == 0.0 => out.push_str(&format!("{}", *value as i64)),
                         Some(Value::Number(value)) => out.push_str(&format!("{value:.1}")),

@@ -2955,6 +2955,7 @@ dependencies = [
  "chrono",
  "cosmic-text",
  "serde",
+ "sys-locale",
  "tiny-skia",
  "toml",
  "zip",

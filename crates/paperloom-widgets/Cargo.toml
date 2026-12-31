@@ -10,9 +10,7 @@ paperloom-common = { path = "../paperloom-common" }
 # Software drawing: no GPU, no windowing toolkit, so the process stays small.
 paperloom-skin = { path = "../paperloom-skin" }
 tiny-skia = "0.11"
-sysinfo = { version = "0.39", default-features = false, features = ["system", "disk", "network"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-chrono-tz = "0.10"
 # The weather feed reads Open-Meteo's answers.
 serde_json = "1"
 
@@ -24,7 +22,16 @@ wayland-client = "0.31"
 smithay-client-toolkit = { version = "0.21", default-features = false }
 libc = "0.2"
 
+# Linux reads the same from the kernel's own files.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["system", "disk", "network"] }
+
+# Everywhere else the system has the time zones itself; the tests compare with these.
+[dev-dependencies]
+chrono-tz = "0.10"
+
 [target.'cfg(windows)'.dependencies]
+chrono-tz = "0.10"
 # What the system's media session is playing (Now playing).
 windows = { version = "0.61", features = ["Foundation", "Media_Control", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = [

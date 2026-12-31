@@ -76,11 +76,7 @@ impl Rotation {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = paths::rotation_file();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, toml::to_string_pretty(self).expect("Rotation always serializes"))
+        crate::config_store::replace(&paths::rotation_file(), &toml::to_string_pretty(self).expect("Rotation always serializes"))
     }
 
     /// The collection that should be playing now: the first matching

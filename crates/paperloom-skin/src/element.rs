@@ -53,6 +53,34 @@ impl Skin {
         self.dir.as_ref().and_then(|dir| dir.file_name()).and_then(|name| name.to_str())
     }
 
+    /// How many pixels the look moves, at its natural size, when `name` grows
+    /// by one; 0 if it doesn't show it, or only in steps.
+    pub fn travel(&self, name: &str) -> f32 {
+        let travel = self.element.iter().map(|element| match element {
+            Element::Bar(bar) if bar.value == name => bar.w,
+            Element::Arc(arc) if arc.value.as_deref() == Some(name) => arc.r * arc.sweep.abs().to_radians(),
+            Element::Hand(hand) if hand.angle == name => hand.length.max(hand.tail).to_radians(),
+            _ => 0.0,
+        });
+        travel.fold(0.0, f32::max)
+    }
+
+    /// Whether anything in the look depends on `name`.
+    pub fn shows(&self, name: &str) -> bool {
+        let named = |text: &str| text.split('{').skip(1).any(|part| part.split('}').next() == Some(name));
+        self.element.iter().any(|element| {
+            element.show_if() == Some(name)
+                || match element {
+                    Element::Text(text) => named(&text.text),
+                    Element::Bar(bar) => bar.value == name,
+                    Element::Arc(arc) => arc.value.as_deref() == Some(name),
+                    Element::Hand(hand) => hand.angle == name,
+                    Element::Segments(segments) => segments.value == name,
+                    _ => false,
+                }
+        })
+    }
+
     pub fn parse(source: &str) -> Result<Self, toml::de::Error> {
         let mut skin: Skin = toml::from_str(source)?;
         let elements = format!("{:?}", skin.element);
@@ -93,19 +121,6 @@ pub enum Element {
 }
 
 impl Element {
-    /// Looks the same whatever the data: drawn once and kept.
-    pub fn is_static(&self) -> bool {
-        if self.show_if().is_some() {
-            return false;
-        }
-        match self {
-            Element::Text(e) => !e.text.contains('{') && !e.marquee,
-            Element::Bar(_) | Element::Hand(_) | Element::Segments(_) => false,
-            Element::Arc(e) => e.value.is_none(),
-            _ => true,
-        }
-    }
-
     /// Drawn only when this variable exists (a network widget has no fraction to fill a bar with).
     pub fn show_if(&self) -> Option<&str> {
         match self {

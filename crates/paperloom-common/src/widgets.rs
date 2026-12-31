@@ -120,7 +120,16 @@ impl Default for Widgets {
 
 impl Widgets {
     pub fn load() -> Self {
-        let mut widgets: Self = fs::read_to_string(paths::widgets_file()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+        Self::read().unwrap_or_default()
+    }
+
+    /// `None` when the file is there but makes no sense (being edited by hand, say).
+    pub fn read() -> Option<Self> {
+        let mut widgets: Self = match fs::read_to_string(paths::widgets_file()) {
+            Ok(text) => toml::from_str(&text).ok()?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => return None,
+        };
         widgets.placed.truncate(MAX_PLACED);
         for placed in &mut widgets.placed {
             placed.opacity = placed.opacity.clamp(0.1, 1.0);
@@ -129,7 +138,7 @@ impl Widgets {
             placed.y = placed.y.clamp(0.0, 0.95);
         }
         widgets.tidy_stacks();
-        widgets
+        Some(widgets)
     }
 
     /// Places a new widget of `kind` a little below-left of the last one so
@@ -149,11 +158,7 @@ impl Widgets {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = paths::widgets_file();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, toml::to_string_pretty(self).expect("Widgets always serializes"))
+        crate::config_store::replace(&paths::widgets_file(), &toml::to_string_pretty(self).expect("Widgets always serializes"))
     }
 }
 

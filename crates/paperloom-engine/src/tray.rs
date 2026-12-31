@@ -16,7 +16,7 @@ use std::io;
 
 use paperloom_common::{TraySize, TrayStyle};
 
-use crate::bus::{Bus, Kind, Message, Writer};
+use paperloom_common::bus::{Bus, Kind, Message, Writer};
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const ITEM: &str = "org.kde.StatusNotifierItem";

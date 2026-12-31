@@ -1,35 +1,37 @@
 //! Data that comes from outside the computer's own counters: the weather (a
 //! small request every quarter of an hour) and what the music player is
-//! playing. Each runs on a thread of its own, only while a widget that shows
-//! it is placed, and keeps its latest answer where the drawing code can read it
-//! without ever waiting.
+//! playing. Only while a widget that shows it is placed, and never waited for:
+//! the latest answer is kept, and the drawing code reads that.
 
 pub mod media;
 pub mod weather;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-static WEATHER_WANTED: AtomicBool = AtomicBool::new(false);
-static MEDIA_WANTED: AtomicBool = AtomicBool::new(false);
+use paperloom_common::widgets::Widgets;
 
-/// Says which feeds the placed widgets need; starts them the first time they do.
-pub fn set_needs(weather: bool, media: bool) {
-    WEATHER_WANTED.store(weather, Ordering::Relaxed);
-    MEDIA_WANTED.store(media, Ordering::Relaxed);
-    if weather {
-        weather::start();
-    }
-    if media {
-        media::start();
-    }
+pub struct Feeds {
+    pub weather: weather::Feed,
+    pub media: media::Feed,
 }
 
-fn weather_wanted() -> bool {
-    WEATHER_WANTED.load(Ordering::Relaxed)
-}
+impl Feeds {
+    pub fn new() -> Self {
+        Self { weather: weather::Feed::new(), media: media::Feed::new() }
+    }
 
-fn media_wanted() -> bool {
-    MEDIA_WANTED.load(Ordering::Relaxed)
+    /// Asks only for what the placed widgets show.
+    pub fn set_needs(&mut self, widgets: &Widgets) {
+        let has = |kind: &str| widgets.placed.iter().any(|placed| placed.kind == kind);
+        self.weather.want(has("weather").then(|| (widgets.weather_city.trim().to_string(), widgets.fahrenheit)));
+        self.media.want(has("nowplaying"));
+    }
+
+    /// When there is something to ask again, if nothing arrives before.
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+    pub fn next_check(&self) -> Option<Instant> {
+        self.weather.next_check().into_iter().chain(self.media.next_check()).min()
+    }
 }
 
 /// Runs a command that must answer quickly and returns what it printed.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use paperloom_common::{log, Settings, TrayStyle};
 
-use crate::bus::{Bus, Kind, Message};
+use paperloom_common::bus::{Bus, Kind, Message};
 use crate::tray::{self, Look, Tray};
 
 /// A lost D-Bus connection is tried again this often.
@@ -114,7 +114,7 @@ impl Session {
     /// Deals with everything the bus has sent.
     pub fn dispatch(&mut self) {
         while let Some(bus) = &mut self.bus {
-            let message = match bus.next() {
+            let message = match bus.next_message() {
                 Ok(Some(message)) => message,
                 Ok(None) => return,
                 Err(err) => return self.lost(&err),

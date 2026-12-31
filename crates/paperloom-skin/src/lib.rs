@@ -7,6 +7,7 @@
 //! No code runs from a skin: it can only describe drawing. That is what makes
 //! it safe to install one from the online catalogue.
 
+mod area;
 mod color;
 mod draw;
 mod element;
@@ -16,9 +17,8 @@ mod vars;
 pub mod rainmeter;
 
 pub use element::Skin;
-pub use registry::{all, default_for, for_kind, get, is_built_in, refresh, set_user_dir};
+pub use registry::{all, default_for, find, for_kind, get, is_built_in, refresh, set_user_dir};
 pub use text::{font_families, Style, Text};
 pub use vars::{clock, meter, preview, Value, Vars};
 
-/// A skin with its draw instructions rendered at `scale`.
-pub use draw::{render, render_at};
+pub use draw::{render, repaint, Patch, Shown};

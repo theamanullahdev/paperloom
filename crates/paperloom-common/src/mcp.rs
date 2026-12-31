@@ -55,18 +55,8 @@ impl McpConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = paths::mcp_file();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, toml::to_string_pretty(self).expect("McpConfig always serializes"))?;
-        // It holds the token: readable by the user only.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        // It holds the token: this makes it readable by the user only.
+        crate::config_store::replace(&paths::mcp_file(), &toml::to_string_pretty(self).expect("McpConfig always serializes"))
     }
 
     /// Where agents connect.

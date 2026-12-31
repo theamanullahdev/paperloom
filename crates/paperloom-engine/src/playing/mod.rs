@@ -128,7 +128,7 @@ impl Talk {
 
     pub fn say_shown(&self) {
         let _ = self.link.send("shown", "");
-        crate::heap::trim();
+        paperloom_common::heap::trim();
     }
 
     pub fn say_rested(&self, position: Option<f64>) {
@@ -270,7 +270,7 @@ impl Talk {
             self.unseen = false;
             self.facts(mpv);
             let _ = self.link.send("shown", "");
-            crate::heap::trim();
+            paperloom_common::heap::trim();
         }
     }
 

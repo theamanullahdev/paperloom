@@ -45,7 +45,7 @@ use crate::control::Control;
 use crate::interact;
 use crate::render::menu;
 use crate::render::Text;
-use crate::widgets::{self, Context};
+use crate::widgets::{lay_over, Context, Widget};
 
 const CLASS_NAME: &str = "PaperloomWidget";
 
@@ -76,9 +76,9 @@ struct Window {
     hwnd: HWND,
     /// Showing a picture failed (logged once).
     failed: bool,
-    placed: Placed,
-    pixmap: Option<Pixmap>,
-    due: Instant,
+    widget: Widget,
+    /// What it shows; the system takes nothing less than all of it.
+    picture: Option<Pixmap>,
 }
 
 /// Where the windows hang: the desktop layer and, on the raised desktop, the
@@ -120,7 +120,7 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
                 paperloom_common::log::warn(&format!("widgets: {err}; trying again"));
                 status(|status| status.problem = err.to_string());
                 std::thread::sleep(Duration::from_secs(3));
-                if control.changed() {
+                if control.changed().is_some() {
                     return Ok(());
                 }
                 continue;
@@ -131,8 +131,7 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
         let mut verified = false;
         let mut verify_at = Instant::now() + Duration::from_millis(800);
         'alive: loop {
-            if control.changed() {
-                let new = Widgets::load();
+            if let Some(new) = control.changed() {
                 if control.test_over() || control.testing() || !new.enabled || new.placed.is_empty() {
                     for window in &windows {
                         // SAFETY: our own windows.
@@ -149,14 +148,11 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
                     }
                     return Ok(());
                 }
-                control.mark_seen();
-                control.sample.set_needs(new.placed.iter().map(|placed| placed.kind.as_str()));
-                let has = |kind: &str| new.placed.iter().any(|placed| placed.kind == kind);
-                crate::feeds::set_needs(has("weather"), has("nowplaying"));
+                control.show(&new);
                 status(|status| status.windows = windows.len() as u32);
             }
             pump_messages();
-            handle_events(&mut windows, owner, control);
+            handle_events(&mut windows, owner);
             let now = Instant::now();
             let paused = control.paused();
             if !paused {
@@ -166,26 +162,24 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
                 // SAFETY: releases this thread's capture; no arguments.
                 unsafe { ReleaseCapture() };
             }
-            let slow = control.slow();
+            let news = std::mem::take(&mut control.news);
+            let context = Context::of(control);
             for window in &mut windows {
+                window.widget.hear(&news);
                 // SAFETY: a plain handle validity query.
                 if unsafe { IsWindow(window.hwnd) } == 0 {
                     break 'alive; // Explorer restarted and took them with it.
                 }
                 // Paused: only a window that has nothing to show yet is drawn.
-                if paused && window.pixmap.is_some() {
+                if (paused && window.picture.is_some()) || !window.widget.is_due(context.now) {
                     continue;
                 }
-                if window.due > now && window.pixmap.is_some() {
+                let patches = window.widget.update(text, &context);
+                if !lay_over(&mut window.picture, patches) {
                     continue;
                 }
-                let Some(frame) = widgets::render(&window.placed, text, &Context { sample: &control.sample, slow }) else {
-                    window.due = now + Duration::from_secs(3600);
-                    continue;
-                };
-                window.due = now + frame.next_change;
-                let Some(pixmap) = frame.pixmap else { continue };
-                if !present(window.hwnd, &pixmap, window.placed.opacity) && !window.failed {
+                let shown = window.picture.as_ref().is_some_and(|picture| present(window.hwnd, picture, window.widget.placed.opacity));
+                if !shown && !window.failed {
                     window.failed = true;
                     let why = last_error("UpdateLayeredWindow");
                     paperloom_common::log::warn(&format!("widgets: a widget picture couldn't be shown ({why})"));
@@ -197,9 +191,9 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
                     DESKTOP_UNSUPPORTED.store(true, Ordering::Relaxed);
                     break 'alive;
                 }
-                window.pixmap = Some(pixmap);
             }
-            if !paused && !verified && now >= verify_at && windows.iter().all(|window| window.pixmap.is_some()) {
+            text.settle();
+            if !paused && !verified && now >= verify_at && windows.iter().all(|window| window.picture.is_some()) {
                 match check_visible(&layer) {
                     Seen::Yes => {
                         verified = true;
@@ -229,10 +223,10 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
                 }
             }
             if now >= next_restack {
-                restack(&layer, &windows);
+                restack(&layer, &handles(&windows));
                 next_restack = now + RESTACK_EVERY;
             }
-            let wake = windows.iter().map(|window| window.due).chain([next_restack]).min().unwrap_or(now + Duration::from_secs(1));
+            let wake = windows.iter().filter(|_| !paused).map(|window| window.widget.due().unwrap_or(now)).chain([next_restack]).min().unwrap_or(next_restack);
             let dragging = input().drag.is_some();
             let nap = if dragging { Duration::from_millis(15) } else { wake.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)) };
             wait_for_input(nap);
@@ -419,7 +413,7 @@ fn menu_owner() -> Result<HWND, Box<dyn Error>> {
 }
 
 /// Saves finished drags and shows the right-click menu.
-fn handle_events(windows: &mut [Window], owner: HWND, control: &mut Control) {
+fn handle_events(windows: &mut [Window], owner: HWND) {
     let events = std::mem::take(&mut input().events);
     // SAFETY: plain metric query.
     let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -428,14 +422,14 @@ fn handle_events(windows: &mut [Window], owner: HWND, control: &mut Control) {
             Event::Dropped(hwnd, left, top) => {
                 if let Some(window) = windows.iter_mut().find(|window| window.hwnd as isize == hwnd) {
                     let (fx, fy) = (left as f32 / screen_w as f32, top as f32 / screen_h as f32);
-                    window.placed.x = fx.clamp(0.0, 0.95);
-                    window.placed.y = fy.clamp(0.0, 0.95);
-                    interact::dropped(window.placed.id, fx, fy, control);
+                    window.widget.placed.x = fx.clamp(0.0, 0.95);
+                    window.widget.placed.y = fy.clamp(0.0, 0.95);
+                    interact::dropped(window.widget.placed.id, fx, fy);
                 }
             }
             Event::Menu(hwnd, x, y) => {
                 let Some(window) = windows.iter().find(|window| window.hwnd as isize == hwnd) else { continue };
-                let items = menu::items(window.placed.drag);
+                let items = menu::items(window.widget.placed.drag);
                 // SAFETY: a popup menu built, shown and destroyed here, owned by our hidden window.
                 let picked = unsafe {
                     let popup = CreatePopupMenu();
@@ -450,7 +444,7 @@ fn handle_events(windows: &mut [Window], owner: HWND, control: &mut Control) {
                 };
                 if picked > 0 {
                     if let Some((choice, _)) = items.get(picked as usize - 1) {
-                        interact::choose(*choice, window.placed.id);
+                        interact::choose(*choice, window.widget.placed.id);
                     }
                 }
             }
@@ -619,18 +613,19 @@ fn make_window(mode: Mode, parent: HWND, style: u32, (x, y, w, h): (i32, i32, i3
     }
 }
 
-/// One widget's window, where `mode` and `layer` say widgets go.
-fn create_widget(mode: Mode, layer: &Layer, placed: &Placed) -> Result<Window, String> {
+/// One widget's window, where `mode` and `layer` say widgets go. `None` if nothing can draw it.
+fn create_widget(mode: Mode, layer: &Layer, placed: &Placed) -> Result<Option<Window>, String> {
+    let Some(widget) = Widget::new(placed.clone()) else { return Ok(None) };
     // The desktop layer spans the virtual screen; widget positions are fractions of the primary monitor.
     // SAFETY: plain metric queries.
     let ((origin_x, origin_y), (screen_w, screen_h)) = unsafe {
         let origin = if mode == Mode::Desktop { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) } else { (0, 0) };
         (origin, (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)))
     };
-    let (w, h) = widgets::size_of(placed);
-    let (w, h) = ((w as f32 * placed.scale) as i32, (h as f32 * placed.scale) as i32);
-    let x = (placed.x * screen_w as f32) as i32 - origin_x;
-    let y = (placed.y * screen_h as f32) as i32 - origin_y;
+    let (w, h) = widget.size();
+    let (w, h) = (w as i32, h as i32);
+    let x = (placed.x * screen_w as f32).round() as i32 - origin_x;
+    let y = (placed.y * screen_h as f32).round() as i32 - origin_y;
     // In the classic layout the icons' window sits above the desktop layer and
     // would swallow every click, so there widgets stay click-through.
     let takes_input = placed.interactive() && (layer.icons.is_some() || mode != Mode::Desktop);
@@ -647,14 +642,14 @@ fn create_widget(mode: Mode, layer: &Layer, placed: &Placed) -> Result<Window, S
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    Ok(Window { hwnd, failed: false, placed: placed.clone(), pixmap: None, due: Instant::now() })
+    Ok(Some(Window { hwnd, failed: false, widget, picture: None }))
 }
 
 /// Brings the windows in line with new settings, touching only what differs.
 fn apply_change(layer: &Layer, windows: &mut Vec<Window>, new: &Widgets) -> Result<(), String> {
     let mode = if layer.desktop.is_some() { Mode::PlainAbove } else { Mode::Desktop };
     windows.retain(|window| {
-        let kept = new.placed.iter().any(|placed| placed.id == window.placed.id);
+        let kept = new.placed.iter().any(|placed| placed.id == window.widget.placed.id);
         if !kept {
             // SAFETY: our own window.
             unsafe { DestroyWindow(window.hwnd) };
@@ -667,25 +662,24 @@ fn apply_change(layer: &Layer, windows: &mut Vec<Window>, new: &Widgets) -> Resu
         (origin, (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)))
     };
     for placed in &new.placed {
-        match windows.iter().position(|window| window.placed.id == placed.id) {
+        match windows.iter().position(|window| window.widget.placed.id == placed.id) {
             Some(index) => {
-                let old = &windows[index].placed;
-                let same = old.kind == placed.kind && old.skin == placed.skin && (old.scale - placed.scale).abs() < 1e-6 && (old.opacity - placed.opacity).abs() < 1e-6 && old.drag == placed.drag && old.menu == placed.menu;
-                if !same {
+                let window = &mut windows[index];
+                let clicks = |placed: &Placed| (placed.drag, placed.menu);
+                if clicks(&window.widget.placed) != clicks(placed) || !window.widget.follow(placed) {
                     // SAFETY: our own window.
-                    unsafe { DestroyWindow(windows[index].hwnd) };
-                    windows[index] = create_widget(mode, layer, placed)?;
+                    unsafe { DestroyWindow(windows.remove(index).hwnd) };
+                    windows.extend(create_widget(mode, layer, placed)?);
                     continue;
                 }
-                let (x, y) = ((placed.x * screen_w as f32) as i32 - origin_x, (placed.y * screen_h as f32) as i32 - origin_y);
+                let (x, y) = ((placed.x * screen_w as f32).round() as i32 - origin_x, (placed.y * screen_h as f32).round() as i32 - origin_y);
                 // SAFETY: our own window.
-                unsafe { SetWindowPos(windows[index].hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
-                windows[index].placed = placed.clone();
+                unsafe { SetWindowPos(window.hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
             }
-            None => windows.push(create_widget(mode, layer, placed)?),
+            None => windows.extend(create_widget(mode, layer, placed)?),
         }
     }
-    restack(layer, windows);
+    restack(layer, &handles(windows));
     Ok(())
 }
 
@@ -705,7 +699,7 @@ fn build(widgets: &Widgets, mode: Mode) -> Result<(Layer, Vec<Window>), Box<dyn 
     let mut windows: Vec<Window> = Vec::new();
     for placed in &widgets.placed {
         match create_widget(mode, &layer, placed) {
-            Ok(window) => windows.push(window),
+            Ok(window) => windows.extend(window),
             Err(err) => {
                 for window in &windows {
                     // SAFETY: our own windows.
@@ -715,7 +709,7 @@ fn build(widgets: &Widgets, mode: Mode) -> Result<(Layer, Vec<Window>), Box<dyn 
             }
         }
     }
-    restack(&layer, &windows);
+    restack(&layer, &handles(&windows));
     let backend = match (mode, raised) {
         (Mode::Desktop, true) => "windows (raised desktop)",
         (Mode::Desktop, false) => "windows (classic desktop)",
@@ -730,18 +724,23 @@ fn build(widgets: &Widgets, mode: Mode) -> Result<(Layer, Vec<Window>), Box<dyn 
     Ok((layer, windows))
 }
 
+/// The windows, and which of them take clicks.
+fn handles(windows: &[Window]) -> Vec<(HWND, bool)> {
+    windows.iter().map(|window| (window.hwnd, window.widget.placed.interactive())).collect()
+}
+
 /// Orders the widgets. Ones that take mouse input go on top of the desktop layer
 /// (above the icons, which would otherwise swallow every click); click-through
 /// ones form a block directly below the icons (raised layout) or on top of the
 /// wallpaper inside the same `WorkerW` (classic layout). The order is touched
 /// only when it has drifted.
-fn restack(layer: &Layer, windows: &[Window]) {
+fn restack(layer: &Layer, windows: &[(HWND, bool)]) {
     // "Show desktop" hides windows: ours come back.
-    for window in windows {
+    for &(window, _) in windows {
         // SAFETY: visibility query and show on our own windows.
         unsafe {
-            if IsWindowVisible(window.hwnd) == 0 {
-                ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+            if IsWindowVisible(window) == 0 {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
             }
         }
     }
@@ -750,11 +749,11 @@ fn restack(layer: &Layer, windows: &[Window]) {
         // SAFETY: z-order queries and changes on windows we own or just found.
         unsafe {
             let above = GetWindow(desktop, GW_HWNDPREV);
-            if windows.iter().any(|window| window.hwnd == above) {
+            if windows.iter().any(|(window, _)| *window == above) {
                 return;
             }
-            for window in windows {
-                SetWindowPos(window.hwnd, if above.is_null() { HWND_TOP } else { above }, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            for &(window, _) in windows {
+                SetWindowPos(window, if above.is_null() { HWND_TOP } else { above }, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             }
         }
         return;
@@ -765,31 +764,31 @@ fn restack(layer: &Layer, windows: &[Window]) {
     }
     // SAFETY: z-order queries and changes on windows we own or just found.
     unsafe {
-        let interactive = |window: &&Window| window.placed.interactive() && layer.icons.is_some();
+        let on_top = |clicks: bool| clicks && layer.icons.is_some();
         let mut previous: Option<HWND> = None;
-        for window in windows.iter().filter(interactive) {
+        for &(window, _) in windows.iter().filter(|(_, clicks)| on_top(*clicks)) {
             let in_place = match previous {
-                Some(above) => GetWindow(above, GW_HWNDNEXT) == window.hwnd,
-                None => GetTopWindow(layer.parent) == window.hwnd,
+                Some(above) => GetWindow(above, GW_HWNDNEXT) == window,
+                None => GetTopWindow(layer.parent) == window,
             };
             if !in_place {
-                SetWindowPos(window.hwnd, previous.unwrap_or(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                SetWindowPos(window, previous.unwrap_or(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             }
-            previous = Some(window.hwnd);
+            previous = Some(window);
         }
 
         let mut previous = layer.icons;
-        for window in windows.iter().filter(|window| !interactive(window)) {
+        for &(window, _) in windows.iter().filter(|(_, clicks)| !on_top(*clicks)) {
             let in_place = match previous {
-                Some(above) => GetWindow(above, GW_HWNDNEXT) == window.hwnd,
+                Some(above) => GetWindow(above, GW_HWNDNEXT) == window,
                 // Classic layout: the first widget is the top child of its WorkerW.
-                None => GetTopWindow(layer.parent) == window.hwnd,
+                None => GetTopWindow(layer.parent) == window,
             };
             if !in_place {
                 let after = previous.unwrap_or(HWND_TOP);
-                SetWindowPos(window.hwnd, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                SetWindowPos(window, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             }
-            previous = Some(window.hwnd);
+            previous = Some(window);
         }
     }
 }
@@ -906,8 +905,7 @@ fn check_visible(layer: &Layer) -> Seen {
     };
     // SAFETY: our own window.
     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-    let probe = Window { hwnd, failed: false, placed: Placed { drag: false, menu: false, ..Placed::default() }, pixmap: None, due: Instant::now() };
-    restack(layer, std::slice::from_ref(&probe));
+    restack(layer, &[(hwnd, false)]);
     let outcome = (|| {
         let Some(mut frame) = Pixmap::new(PATCH as u32, PATCH as u32) else { return Seen::Yes };
         for pixel in frame.data_mut().as_chunks_mut::<4>().0 {
@@ -1007,17 +1005,20 @@ pub fn probe() -> Vec<String> {
     let mut lines = Vec::new();
     let mut seen_in: Option<&str> = None;
     let mut text = Text::new();
-    let sample = crate::sample::Sample::new();
+    let (mut sample, feeds) = (crate::sample::Sample::new(), crate::feeds::Feeds::new());
+    sample.refresh();
     // The test looks at the desktop, so other windows are minimised for its length (and restored).
     show_desktop(true);
     std::thread::sleep(Duration::from_millis(900));
     for (mode, name) in [(Mode::Desktop, "under the icons, attached to the desktop layer"), (Mode::PlainAbove, "plain windows just above the desktop")] {
         match build(&widgets, mode) {
             Err(err) => lines.push(format!("[FAIL] {name}: the windows couldn't be made — {err}")),
-            Ok((layer, windows)) => {
+            Ok((layer, mut windows)) => {
                 // Draw each window's real picture first, as the real thing does.
-                let drawn = windows.iter().all(|window| {
-                    widgets::render(&window.placed, &mut text, &Context { sample: &sample, slow: false }).and_then(|frame| frame.pixmap).is_some_and(|pixmap| present(window.hwnd, &pixmap, window.placed.opacity))
+                let context = Context { sample: &sample, feeds: &feeds, slow: false, now: Instant::now() };
+                let drawn = windows.iter_mut().all(|window| {
+                    lay_over(&mut window.picture, window.widget.update(&mut text, &context));
+                    window.picture.as_ref().is_some_and(|picture| present(window.hwnd, picture, window.widget.placed.opacity))
                 });
                 if !drawn {
                     lines.push(format!("[FAIL] {name}: a widget's picture couldn't be shown ({})", last_error("UpdateLayeredWindow")));

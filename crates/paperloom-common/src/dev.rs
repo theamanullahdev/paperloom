@@ -32,11 +32,7 @@ impl DevSwitches {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = paths::dev_file();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, toml::to_string_pretty(self).expect("DevSwitches always serializes"))
+        crate::config_store::replace(&paths::dev_file(), &toml::to_string_pretty(self).expect("DevSwitches always serializes"))
     }
 
     /// The switches in force right now: all off unless developer mode is on.

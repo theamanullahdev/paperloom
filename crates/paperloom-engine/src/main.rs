@@ -21,14 +21,9 @@
 
 mod backends;
 #[cfg(all(unix, not(target_os = "macos")))]
-mod bus;
-#[cfg(all(unix, not(target_os = "macos")))]
 mod children;
-mod heap;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod desktop_background;
-#[cfg(all(unix, not(target_os = "macos")))]
-mod files;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod host;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -57,8 +52,6 @@ mod player;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod playing;
 #[cfg(all(unix, not(target_os = "macos")))]
-mod power;
-#[cfg(all(unix, not(target_os = "macos")))]
 mod remote;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod session;
@@ -72,7 +65,7 @@ use std::error::Error;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    heap::limit_arenas();
+    paperloom_common::heap::limit_arenas();
     paperloom_common::log::init("engine");
     let mut args = env::args().skip(1);
     let mut first = args.next();

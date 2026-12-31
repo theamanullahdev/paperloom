@@ -45,6 +45,45 @@ fn built_in() -> &'static [Skin] {
     })
 }
 
+/// The installed looks' folders and what their `skin.toml` says, in order.
+fn installed(dir: &Path) -> impl Iterator<Item = (PathBuf, String)> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    folders.sort();
+    folders.into_iter().filter_map(|folder| std::fs::read_to_string(folder.join("skin.toml")).ok().map(|source| (folder, source)))
+}
+
+/// Reads the one look a widget of `kind` uses, without keeping (or even
+/// reading) the others: `id`, or if it is gone or can't show `kind`, the look
+/// new widgets of that kind start with. `dir` is where installed looks live.
+pub fn find(dir: &Path, id: &str, kind: &str) -> Option<Skin> {
+    let shows = |skin: &Skin| skin.kinds.iter().any(|candidate| candidate == kind);
+    // A look names itself, so one that doesn't say `word` needn't be taken apart.
+    let ours = |word: &str| BUILT_IN.iter().filter(move |source| source.contains(word)).filter_map(|source| Skin::parse(source).ok()).collect::<Vec<Skin>>();
+    let theirs = |word: &str| {
+        let mut found = Vec::new();
+        for (folder, source) in installed(dir).filter(|(_, source)| source.contains(word)) {
+            if let Ok(skin) = Skin::parse(&source) {
+                found.push(Skin { dir: Some(folder), ..skin });
+            }
+        }
+        found
+    };
+    let named = |id: &str| theirs(id).into_iter().chain(ours(id)).find(|skin| skin.id == id).filter(shows);
+    if let Some(skin) = Some(id).filter(|id| !id.is_empty()).and_then(named) {
+        return Some(skin);
+    }
+    let first = |skins: Vec<Skin>| {
+        let mut skins: Vec<Skin> = skins.into_iter().filter(shows).collect();
+        let at = skins.iter().position(|skin| skin.id.ends_with("/card")).unwrap_or(0);
+        (at < skins.len()).then(|| skins.swap_remove(at))
+    };
+    match first(ours(kind)) {
+        // An installed look with the same name takes its place.
+        Some(skin) => named(&skin.id).or(Some(skin)),
+        None => first(theirs(kind)),
+    }
+}
+
 struct Installed {
     dir: PathBuf,
     skins: Vec<&'static Skin>,
@@ -62,19 +101,11 @@ pub fn set_user_dir(dir: &Path) {
 pub fn refresh() {
     let dir = INSTALLED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).dir.clone();
     let mut found: Vec<&'static Skin> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut folders: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
-        folders.sort();
-        for folder in folders {
-            let Ok(source) = std::fs::read_to_string(folder.join("skin.toml")) else { continue };
-            match Skin::parse(&source) {
-                Ok(mut skin) => {
-                    skin.dir = Some(folder);
-                    // Skins live for the whole run (a few kilobytes each); a refresh replaces the list.
-                    found.push(Box::leak(Box::new(skin)));
-                }
-                Err(err) => eprintln!("paperloom-skin: {} didn't parse: {err}", folder.display()),
-            }
+    for (folder, source) in installed(&dir) {
+        match Skin::parse(&source) {
+            // Skins live for the whole run (a few kilobytes each); a refresh replaces the list.
+            Ok(skin) => found.push(Box::leak(Box::new(Skin { dir: Some(folder), ..skin }))),
+            Err(err) => eprintln!("paperloom-skin: {} didn't parse: {err}", folder.display()),
         }
     }
     INSTALLED.write().unwrap_or_else(|poisoned| poisoned.into_inner()).skins = found;
@@ -142,7 +173,23 @@ mod tests {
         let skin = get("clock/test").expect("installed look is listed");
         assert_eq!(skin.dir.as_deref(), Some(folder.as_path()));
         assert!(for_kind("clock").iter().any(|candidate| candidate.id == "clock/test"));
+        // The widgets read only the one they show, and find the same.
+        let one = |id: &str, kind: &str| find(&dir, id, kind).map(|skin| (skin.id, skin.dir));
+        assert_eq!(one("clock/test", "clock"), Some(("clock/test".to_string(), Some(folder))));
+        for (id, kind) in [("clock/test", "cpu"), ("clock/gone", "clock"), ("", "date"), ("meter/ring", "memory"), ("clock/card", "clock"), ("", "nonsense")] {
+            let slow = get(id).filter(|skin| skin.kinds.iter().any(|candidate| candidate == kind)).or_else(|| default_for(kind));
+            assert_eq!(one(id, kind).map(|(id, _)| id), slow.map(|skin| skin.id.clone()), "{id} for {kind}");
+        }
         set_user_dir(Path::new(""));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn looks_know_what_they_show() {
+        let look = |id: &str| find(Path::new(""), id, "cpu").unwrap();
+        let ring = look("meter/ring");
+        assert!(ring.shows("fraction") && !ring.shows("position"));
+        assert!(ring.travel("fraction") > 100.0, "a ring's length");
+        assert_eq!(ring.travel("percent"), 0.0);
     }
 }

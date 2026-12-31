@@ -4,7 +4,12 @@
 //! the settings moved, then returns (its windows go with it).
 
 #[cfg(all(unix, not(target_os = "macos")))]
-use {crate::control::Control, crate::render::Text, paperloom_common::widgets::Widgets};
+use {
+    crate::control::Control,
+    crate::render::Text,
+    paperloom_common::widgets::Widgets,
+    std::time::{Duration, Instant},
+};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
@@ -19,6 +24,17 @@ pub fn run(widgets: &Widgets, text: &mut Text, control: &mut Control) -> Result<
         wayland::run(widgets, text, control)
     } else {
         x11::run(widgets, text, control)
+    }
+}
+
+/// After drawing: lets go of what was only needed for that and, if nothing is
+/// due for a while, of everything that can be made again.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn settle(text: &mut Text, now: Instant, until: Option<Instant>) {
+    text.settle();
+    if until.is_none_or(|until| until >= now + Duration::from_secs(10)) {
+        text.rest();
+        paperloom_common::heap::trim();
     }
 }
 

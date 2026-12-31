@@ -5,20 +5,17 @@
 
 use paperloom_common::widgets::{self, Widgets};
 
-use crate::control::Control;
 use crate::render::menu::Choice;
 
-/// A widget was dropped at (`x`, `y`), as fractions of the screen. Saved without
-/// making the process reload itself: the window is already where it should be.
-pub fn dropped(id: u32, x: f32, y: f32, control: &mut Control) {
+/// A widget was dropped at (`x`, `y`), as fractions of the screen. Its window
+/// is there already; when the process sees the settings change, the other
+/// windows of its stack follow.
+pub fn dropped(id: u32, x: f32, y: f32) {
     let mut all = Widgets::load();
-    if let Some(stacked) = all.placed.iter().find(|placed| placed.id == id).map(|placed| placed.stack != 0) {
+    if all.placed.iter().any(|placed| placed.id == id) {
         // A widget in a stack takes its whole stack along.
         all.move_member(id, x, y, paperloom_common::primary_size().unwrap_or((1920, 1080)));
-        // Alone, its window is already in place; a stack's other windows still have to follow.
-        if all.save().is_ok() && !stacked {
-            control.mark_seen();
-        }
+        let _ = all.save();
     }
 }
 

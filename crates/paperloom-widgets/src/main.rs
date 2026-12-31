@@ -5,24 +5,28 @@
 //! never draws a widget, so neither can slow the other down.
 //!
 //! One copy runs at a time (a lock file). It follows `widgets.toml`: a change
-//! is picked up within a couple of seconds, and switching widgets off (or
-//! removing the last one) ends the process.
+//! shows at once, and switching widgets off (or removing the last one) ends
+//! the process.
 
 mod control;
 mod feeds;
 mod guard;
 mod interact;
 mod render;
-mod selftest;
 mod sample;
+mod selftest;
 mod surface;
+mod watch;
 mod widgets;
+mod zone;
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use paperloom_common::widgets::{Running, Widgets};
+use paperloom_common::widgets::{Running, Status, Widgets};
 
 fn main() -> ExitCode {
+    paperloom_common::heap::limit_arenas();
     paperloom_common::log::init("widgets");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--selftest") {
@@ -54,19 +58,16 @@ fn main() -> ExitCode {
     if testing {
         control.test_for(args.iter().position(|arg| arg == "--test").and_then(|at| args.get(at + 1)).and_then(|value| value.parse().ok()).unwrap_or(20));
     }
-    paperloom_common::widgets::Status::update(|status| {
+    Status::update(|status| {
         status.problem.clear();
         status.paused.clear();
         status.windows = 0;
         status.backend.clear();
     });
-    paperloom_skin::set_user_dir(&paperloom_common::skins_dir());
 
     // Errors in a row: one is retried (a hiccup of the desktop), several stop the process.
     let mut failures = 0;
     loop {
-        // A look may have been installed (or removed) since the last pass.
-        paperloom_skin::refresh();
         let widgets = if testing { surface::test_widgets() } else { Widgets::load() };
         if !testing && (!widgets.enabled || widgets.placed.is_empty()) {
             return ExitCode::SUCCESS;
@@ -80,25 +81,25 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
-        control.mark_seen();
-        widgets::forget();
-        control.sample.set_needs(widgets.placed.iter().map(|placed| placed.kind.as_str()));
-        let has = |kind: &str| widgets.placed.iter().any(|placed| placed.kind == kind);
-        feeds::set_needs(has("weather"), has("nowplaying"));
-        let started = std::time::Instant::now();
+        control.show(&widgets);
+        let started = Instant::now();
         if let Err(err) = surface::run(&widgets, &mut text, &mut control) {
             eprintln!("paperloom-widgets: {err}");
-            paperloom_common::widgets::Status::update(|status| status.problem = err.to_string());
+            Status::update(|status| status.problem = err.to_string());
             // A pass that ran for a while was fine before it failed.
-            failures = if started.elapsed() > std::time::Duration::from_secs(30) { 1 } else { failures + 1 };
+            failures = if started.elapsed() > Duration::from_secs(30) { 1 } else { failures + 1 };
             if failures >= 5 {
                 paperloom_common::log::error(&format!("widgets stopped after repeated failures: {err}"));
                 return ExitCode::FAILURE;
             }
             paperloom_common::log::warn(&format!("widgets: {err}; trying again"));
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(5));
         } else {
             failures = 0;
+            // A desktop that closes the windows as soon as they are made isn't asked in a rush.
+            if started.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
     }
 }

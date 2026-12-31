@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use paperloom_common::ipc::{Command, Listener};
 use paperloom_common::{log, Settings};
 
-use crate::files::Files;
+use paperloom_common::files::Files;
 use crate::player::{self, Flow};
-use crate::power::Power;
+use paperloom_common::power::Power;
 use crate::remote::{Mpv, News};
 use crate::session::Session;
 use crate::{children, link, rotation};

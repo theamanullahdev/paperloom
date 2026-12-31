@@ -4,10 +4,16 @@
 //! piece and must not drag in anything heavy (no GUI toolkit deps here).
 
 pub mod autostart;
+/// A small D-Bus client, for the panel icon, the lock screen and the music player.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod bus;
 mod config_store;
 pub mod dev;
 pub mod diagnostics;
 mod display;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod files;
+pub mod heap;
 pub mod hotkey;
 /// GUI <-> engine wire protocol. Kept as its own namespace (`ipc::Command`,
 /// not re-exported flat) since `Command` would otherwise collide with
@@ -23,6 +29,8 @@ pub mod media;
 pub mod memory;
 pub mod os_auth;
 mod paths;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod power;
 pub mod process;
 pub mod reveal;
 pub mod usage_history;

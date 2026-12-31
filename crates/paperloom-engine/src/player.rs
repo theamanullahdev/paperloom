@@ -519,7 +519,7 @@ mod budget_tests {
             eprintln!("ffmpeg missing: budget test skipped");
             return;
         }
-        crate::heap::limit_arenas();
+        paperloom_common::heap::limit_arenas();
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("vo", "null")?;
             init.set_property("ao", "null")?;
@@ -532,7 +532,7 @@ mod budget_tests {
         }
         mpv.command("loadfile", &[clip.to_str().unwrap()]).expect("loads");
         std::thread::sleep(std::time::Duration::from_secs(4));
-        crate::heap::trim();
+        paperloom_common::heap::trim();
         let private = paperloom_common::memory::private_bytes(std::process::id()).expect("private memory is readable") / 1_048_576;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(private <= LIMIT_MB, "engine used {private} MB of its own memory (budget {LIMIT_MB} MB)");

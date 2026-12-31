@@ -1,8 +1,8 @@
-//! A small D-Bus client (Linux): just what the engine needs of it, which is
-//! to publish the panel icon (`tray.rs`), to hear about the lock screen
-//! (`lock_state.rs`), and to notice a change of desktop theme.
+//! A small D-Bus client (Linux): just what Paperloom needs of it. The engine
+//! publishes the panel icon with it, hears about the lock screen and notices a
+//! change of desktop theme; the widgets hear what the music player is playing.
 //!
-//! Written out here because the engine is always running. A full D-Bus
+//! Written out here because those two are always running. A full D-Bus
 //! library brings an async runtime, extra threads and megabytes of code; this
 //! is one socket that sleeps in the main loop's `poll` with the others.
 //!
@@ -16,7 +16,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-/// Nothing the engine talks about comes near this; a larger message means
+/// Nothing Paperloom talks about comes near this; a larger message means
 /// the stream is broken.
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long one answer may take before the bus counts as gone.
@@ -190,6 +190,136 @@ impl<'a> Reader<'a> {
         self.take(1)?;
         Some(text)
     }
+
+    /// An `x`: a whole number of 64 bits.
+    pub fn i64(&mut self) -> Option<i64> {
+        self.wide(8).map(|value| value as i64)
+    }
+
+    /// An `as`: a list of texts.
+    pub fn texts(&mut self) -> Option<Vec<&'a str>> {
+        match self.value("as", 0)?.0 {
+            Value::List(texts) => Some(texts.iter().filter_map(Value::text).collect()),
+            _ => None,
+        }
+    }
+
+    /// An `a{sv}`: named values of any type.
+    pub fn named(&mut self) -> Option<Vec<(&'a str, Value<'a>)>> {
+        match self.value("a{sv}", 0)?.0 {
+            Value::Named(named) => Some(named),
+            _ => None,
+        }
+    }
+
+    /// One value of the first type in `signature`, and what is left of `signature` after it.
+    fn value<'s>(&mut self, signature: &'s str, depth: u32) -> Option<(Value<'a>, &'s str)> {
+        const DEEPEST: u32 = 16;
+        if depth > DEEPEST {
+            return None;
+        }
+        let rest = signature.get(1..)?;
+        let value = match signature.as_bytes()[0] {
+            b'y' => Value::Number(f64::from(*self.take(1)?.first()?)),
+            b'b' => Value::Bool(self.bool()?),
+            b'n' => Value::Number(f64::from(self.wide(2)? as i16)),
+            b'q' => Value::Number(f64::from(self.wide(2)? as u16)),
+            b'i' => Value::Number(f64::from(self.i32()?)),
+            b'u' | b'h' => Value::Number(f64::from(self.u32()?)),
+            b'x' => Value::Number(self.wide(8)? as i64 as f64),
+            b't' => Value::Number(self.wide(8)? as f64),
+            b'd' => Value::Number(f64::from_bits(self.wide(8)?)),
+            b's' | b'o' => Value::Text(self.text()?),
+            b'g' => Value::Text(self.signature()?),
+            b'v' => {
+                let inner = self.signature()?;
+                self.value(inner, depth + 1)?.0
+            }
+            b'(' => {
+                self.align(8);
+                let (mut items, mut left) = (Vec::new(), rest);
+                while !left.starts_with(')') {
+                    let (item, after) = self.value(left, depth + 1)?;
+                    items.push(item);
+                    left = after;
+                }
+                return Some((Value::List(items), &left[1..]));
+            }
+            b'a' => {
+                let length = self.u32()? as usize;
+                self.align(if matches!(rest.as_bytes().first()?, b'x' | b't' | b'd' | b'(' | b'{') { 8 } else { 1 });
+                let end = self.at.checked_add(length).filter(|end| *end <= self.bytes.len())?;
+                let after = after_one(rest)?;
+                let (mut items, mut named) = (Vec::new(), Vec::new());
+                while self.at < end {
+                    if let Some(entry) = rest.strip_prefix('{') {
+                        self.align(8);
+                        let (key, of_value) = self.value(entry, depth + 1)?;
+                        let (value, _) = self.value(of_value, depth + 1)?;
+                        if let Value::Text(key) = key {
+                            named.push((key, value));
+                        }
+                    } else {
+                        items.push(self.value(rest, depth + 1)?.0);
+                    }
+                }
+                return Some((if rest.starts_with('{') { Value::Named(named) } else { Value::List(items) }, after));
+            }
+            _ => return None,
+        };
+        Some((value, rest))
+    }
+
+    /// An unsigned number of 2 or 8 bytes.
+    fn wide(&mut self, bytes: usize) -> Option<u64> {
+        self.align(bytes);
+        let taken = self.take(bytes)?;
+        let add = |number: u64, byte: &u8| number << 8 | u64::from(*byte);
+        Some(if self.big_endian { taken.iter().fold(0, add) } else { taken.iter().rev().fold(0, add) })
+    }
+}
+
+/// What is left of `signature` after its first complete type.
+fn after_one(signature: &str) -> Option<&str> {
+    let mut open = 0;
+    for (at, kind) in signature.bytes().enumerate() {
+        match kind {
+            b'a' => continue,
+            b'(' | b'{' => open += 1,
+            b')' | b'}' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return signature.get(at + 1..);
+        }
+    }
+    None
+}
+
+/// A value whose type is only known once it arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value<'a> {
+    Text(&'a str),
+    Number(f64),
+    Bool(bool),
+    List(Vec<Value<'a>>),
+    Named(Vec<(&'a str, Value<'a>)>),
+}
+
+impl<'a> Value<'a> {
+    pub fn text(&self) -> Option<&'a str> {
+        match self {
+            Self::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
 }
 
 const FIELD_PATH: u8 = 1;
@@ -341,8 +471,8 @@ impl Bus {
         Ok(self.serial)
     }
 
-    /// Calls a method and doesn't wait; the answer arrives through `next`
-    /// with this serial in `reply_to`.
+    /// Calls a method and doesn't wait; the answer arrives through
+    /// `next_message` with this serial in `reply_to`.
     pub fn call(&mut self, (to, path, interface): (&str, &str, &str), member: &str, signature: &str, fill: impl FnOnce(&mut Writer)) -> io::Result<u32> {
         self.send(1, 0, 0, &[(FIELD_PATH, path), (FIELD_INTERFACE, interface), (FIELD_MEMBER, member), (FIELD_DESTINATION, to)], signature, fill)
     }
@@ -408,7 +538,7 @@ impl Bus {
     }
 
     /// The next message, if one is there. An error means the bus is gone.
-    pub fn next(&mut self) -> io::Result<Option<Message>> {
+    pub fn next_message(&mut self) -> io::Result<Option<Message>> {
         match self.waiting.pop_front() {
             Some(message) => Ok(Some(message)),
             None => self.receive(false),
@@ -498,6 +628,60 @@ mod tests {
         read.align(8);
         assert_eq!((read.text(), read.signature(), read.text()), (Some("Id"), Some("s"), Some("x")));
         assert_eq!(read.u32(), None);
+    }
+
+    #[test]
+    fn values_of_any_type_are_read() {
+        // What a music player answers about itself.
+        let mut body = Writer::default();
+        body.array(8, |out| {
+            out.entry("Rate", "d", |out| {
+                out.align(8);
+                out.bytes.extend_from_slice(&1.5f64.to_le_bytes());
+            });
+            out.entry("CanPlay", "b", |out| {
+                out.bool(true);
+            });
+            out.entry("Metadata", "a{sv}", |out| {
+                out.array(8, |out| {
+                    out.entry("mpris:length", "x", |out| {
+                        out.align(8);
+                        out.bytes.extend_from_slice(&337_000_000i64.to_le_bytes());
+                    });
+                    out.entry("xesam:artist", "as", |out| {
+                        out.array(4, |out| {
+                            out.text("Miles Davis").text("John Coltrane");
+                        });
+                    });
+                    out.entry("odd", "(ya(sv))", |out| {
+                        out.group().byte(7).array(8, |out| {
+                            out.group().text("a").signature("u").u32(3);
+                        });
+                    });
+                });
+            });
+            out.entry("PlaybackStatus", "s", |out| {
+                out.text("Playing");
+            });
+        });
+        let read = |bytes: &[u8]| Reader { bytes, at: 0, big_endian: false }.named().map(|named| format!("{named:?}"));
+        let all = read(&body.bytes).unwrap();
+        assert_eq!(
+            all,
+            "[(\"Rate\", Number(1.5)), (\"CanPlay\", Bool(true)), (\"Metadata\", Named([(\"mpris:length\", Number(337000000.0)), \
+             (\"xesam:artist\", List([Text(\"Miles Davis\"), Text(\"John Coltrane\")])), \
+             (\"odd\", List([Number(7.0), List([List([Text(\"a\"), Number(3.0)])])]))])), (\"PlaybackStatus\", Text(\"Playing\"))]"
+        );
+        // Cut short or scrambled, it is nothing: never a crash.
+        for cut in 0..body.bytes.len() {
+            assert_eq!(read(&body.bytes[..cut]), None, "cut at {cut}");
+            let mut scrambled = body.bytes.clone();
+            scrambled[cut] ^= 0x55;
+            read(&scrambled);
+        }
+        for signature in ["", "a", "a{", "a{s", "(", "((((((((((((((((((((((((((((((i", "z"] {
+            assert_eq!(Reader { bytes: &[1; 64], at: 0, big_endian: false }.value(signature, 0), None, "{signature}");
+        }
     }
 
     #[test]

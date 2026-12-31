@@ -1,4 +1,4 @@
-//! Keeps the engine's heap tight (Linux with glibc; elsewhere these do nothing).
+//! Keeps a program's heap tight (Linux with glibc; elsewhere these do nothing).
 //!
 //! glibc gives every busy thread its own memory arena and keeps freed pages
 //! in them. A player with a dozen threads ends up holding tens of megabytes
@@ -16,7 +16,6 @@ pub fn limit_arenas() {
 }
 
 /// Gives unused heap pages back.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only returns free pages to the system.
