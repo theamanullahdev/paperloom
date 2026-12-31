@@ -54,7 +54,7 @@ fn open_folder(dir: &Path) -> bool {
 }
 
 /// `file:///…` with everything outside the safe set percent-encoded.
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(all(unix, any(not(target_os = "macos"), test)))]
 fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut uri = String::from("file://");

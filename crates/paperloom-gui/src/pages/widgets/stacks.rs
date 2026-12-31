@@ -144,7 +144,7 @@ impl State {
                 .spacing(12)
                 .align_y(Alignment::Center),
                 text("In this stack").size(16).color(t.foreground),
-                text("Remove takes only that widget out; ⋯ changes its look.").size(13).color(t.muted_foreground),
+                text("Remove takes only that widget out; the three dots change its look.").size(13).color(t.muted_foreground),
                 row(members).spacing(16).wrap().vertical_spacing(16),
                 Space::new().height(Length::Fixed(8.0)),
                 row![

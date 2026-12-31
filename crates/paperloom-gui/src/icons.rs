@@ -30,6 +30,16 @@ pub fn ellipsis() -> svg::Handle {
     svg::Handle::from_memory(include_bytes!("../assets/icons/ellipsis.svg").as_slice())
 }
 
+/// Closes or puts away what it sits on.
+pub fn close() -> svg::Handle {
+    svg::Handle::from_memory(include_bytes!("../assets/icons/x.svg").as_slice())
+}
+
+/// Marks a favorite.
+pub fn star() -> svg::Handle {
+    svg::Handle::from_memory(include_bytes!("../assets/icons/star.svg").as_slice())
+}
+
 /// Nav icon for the online library.
 pub fn globe() -> svg::Handle {
     svg::Handle::from_memory(include_bytes!("../assets/icons/globe.svg").as_slice())

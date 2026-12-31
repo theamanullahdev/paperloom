@@ -142,6 +142,11 @@ pub fn ghost(_theme: &iced::Theme, status: button::Status) -> button::Style {
     themed(base(background, text_color, None), status, "button_ghost")
 }
 
+/// An icon in one colour, `size` wide and high.
+pub fn icon<'a>(which: iced::widget::svg::Handle, size: f32, color: Color) -> iced::widget::Svg<'a> {
+    iced::widget::svg(which).width(size).height(size).style(move |_theme, _status| iced::widget::svg::Style { color: Some(color) })
+}
+
 /// Text for a button or chip: never wrapped mid-label. A crowded row
 /// should move whole buttons to the next line (`row(..).wrap()`), not break
 /// "Stop and quit Paperloom" into one word per line.

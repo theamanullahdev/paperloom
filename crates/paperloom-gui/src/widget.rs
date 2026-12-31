@@ -50,7 +50,19 @@ fn placement() -> Placement {
     *PLACEMENT.get_or_init(|| Placement { point: Point::new(MARGIN, MARGIN), edge: Edge::Bottom, arrow_at: WIDTH / 2.0 })
 }
 
+/// Whether the pop-up can have round corners and an arrow, with the desktop
+/// showing around them. Wayland's windows are drawn without that (and can't
+/// choose their place, so an arrow would point at nothing), and macOS's too:
+/// there it is a plain rectangle.
+fn see_through() -> bool {
+    let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    !cfg!(target_os = "macos") && !(cfg!(target_os = "linux") && wayland)
+}
+
 fn window_size(edge: Edge) -> Size {
+    if !see_through() {
+        return Size::new(WIDTH, HEIGHT);
+    }
     match edge {
         Edge::Top | Edge::Bottom => Size::new(WIDTH, HEIGHT + ARROW),
         Edge::Left | Edge::Right => Size::new(WIDTH + ARROW, HEIGHT),
@@ -64,7 +76,7 @@ pub fn run(at: Option<(i32, i32)>) -> iced::Result {
         .title("Paperloom")
         .executor::<crate::background::Background>()
         .theme(Widget::theme)
-        .style(|_widget, theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: theme.palette().text })
+        .style(|widget, theme| iced::theme::Style { background_color: if see_through() { iced::Color::TRANSPARENT } else { widget.tokens().background }, text_color: theme.palette().text })
         .subscription(Widget::subscription)
         .default_font(theme::body_font())
         .font(include_bytes!("../assets/fonts/IBMPlexSans.ttf").as_slice())
@@ -73,7 +85,7 @@ pub fn run(at: Option<(i32, i32)>) -> iced::Result {
             size: window_size(placed.edge),
             position: iced::window::Position::Specific(placed.point),
             decorations: false,
-            transparent: true,
+            transparent: see_through(),
             resizable: false,
             level: iced::window::Level::AlwaysOnTop,
             icon: crate::window_icon(),
@@ -401,7 +413,7 @@ impl Widget {
             svg(icons::film()).width(20).height(20).style(move |_theme, _status| svg::Style { color: Some(t.primary) }),
             text("Paperloom").font(theme::display_font()).size(18).color(t.primary),
             Space::new().width(Length::Fill),
-            button(text("✕").size(14).color(t.muted_foreground)).padding([2, 8]).style(crate::ui::ghost).on_press(Message::Close),
+            button(crate::ui::icon(icons::close(), 14.0, t.muted_foreground)).padding([4, 8]).style(crate::ui::ghost).on_press(Message::Close),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -501,12 +513,16 @@ impl Widget {
         .spacing(12)
         .padding(16);
 
+        let radius = if see_through() { crate::theme::radius_popup() } else { 0.0 };
         let card = container(body).width(Length::Fill).height(Length::Fill).style(move |_theme| container::Style {
             background: Some(Background::Color(t.background)),
-            border: Border { color: t.border, width: 1.0, radius: crate::theme::radius_popup().into() },
+            border: Border { color: t.border, width: 1.0, radius: radius.into() },
             shadow: Shadow::default(),
             ..container::Style::default()
         });
+        if !see_through() {
+            return card.into();
+        }
 
         let placed = placement();
         let pointer = |width: Length, height: Length| {

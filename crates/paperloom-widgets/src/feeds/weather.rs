@@ -44,7 +44,7 @@ struct Asking {
     city: String,
     answer: Receiver<Result<(Weather, Place), String>>,
     /// Closes when the answer is there, which wakes the main loop.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     done: std::os::unix::net::UnixStream,
 }
 
@@ -114,12 +114,12 @@ impl Feed {
 
 fn ask(wanted: Wanted, city: String, place: Option<Place>) -> Option<Asking> {
     let (send, answer) = std::sync::mpsc::channel();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let (done, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
     let (about, fahrenheit) = (city.clone(), wanted.1);
     let work = move || {
         let _ = send.send(fetch(&about, place, fahrenheit));
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         drop(theirs);
     };
     std::thread::Builder::new().name("weather".into()).stack_size(256 * 1024).spawn(work).ok()?;
@@ -127,7 +127,7 @@ fn ask(wanted: Wanted, city: String, place: Option<Place>) -> Option<Asking> {
         wanted,
         city,
         answer,
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         done,
     })
 }

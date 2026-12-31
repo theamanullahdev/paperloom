@@ -17,8 +17,8 @@ use paperloom_skin::Skin;
 
 use super::{card, BrowseTab, Message, State};
 use crate::pages::widgets_looks;
-use crate::theme;
 use crate::ui;
+use crate::{icons, theme};
 
 /// How many looks of an open pack are drawn at a time.
 pub(super) const PAGE: usize = 24;
@@ -159,7 +159,7 @@ impl State {
         let line = row![
             button(
                 row![
-                    text(if open { "▾" } else { "▸" }).size(14).color(t.muted_foreground).width(Length::Fixed(16.0)),
+                    ui::icon(if open { icons::chevron_down() } else { icons::chevron_right() }, 14.0, t.muted_foreground),
                     text(name.clone()).size(15).color(t.foreground),
                     text(detail).size(13).color(t.muted_foreground),
                 ]

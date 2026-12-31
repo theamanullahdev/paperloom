@@ -1093,7 +1093,11 @@ impl State {
         };
         let poster = container(stack![self.poster(entry, t), status, menu]).clip(true).width(Length::Fill).height(Length::Fill);
 
-        let name = text(if entry.favorite { format!("★ {}", entry.display_name) } else { entry.display_name.clone() }).size(if size == ViewSize::Small { 12 } else { 13 }).color(t.foreground).wrapping(text::Wrapping::None);
+        let mut name = row![].spacing(5).align_y(Alignment::Center);
+        if entry.favorite {
+            name = name.push(crate::ui::icon(icons::star(), 12.0, t.primary));
+        }
+        let name = name.push(text(entry.display_name.clone()).size(if size == ViewSize::Small { 12 } else { 13 }).color(t.foreground).wrapping(text::Wrapping::None));
         let chrome: Element<'a, Message> = match size {
             ViewSize::Small => row![container(name).width(Length::Fill).clip(true), play_button(entry.id, t)].spacing(6).align_y(Alignment::Center).padding([6, 6]).into(),
             ViewSize::Medium | ViewSize::Large => column![
@@ -1163,7 +1167,7 @@ impl State {
         let shown: Vec<&Collection> = self.library.collections.iter().filter(|collection| !collection.hidden).collect();
         if shown.is_empty() {
             page = page.push(
-                text("No collections yet. Make one here, or from any wallpaper's ⋮ menu. A wallpaper can be in as many collections as you like; nothing is copied.")
+                text("No collections yet. Make one here, or from any wallpaper's three-dot menu. A wallpaper can be in as many collections as you like; nothing is copied.")
                     .color(t.muted_foreground),
             );
         } else {
@@ -1325,7 +1329,7 @@ impl State {
         column![
             back,
             row![title, Space::new().width(Length::Fill), actions].spacing(12).align_y(Alignment::Center).wrap().vertical_spacing(8),
-            self.wallpapers(entries, view, "Nothing here yet. Use a wallpaper's ⋮ menu → Collections to add it, or import while this collection is open.", t),
+            self.wallpapers(entries, view, "Nothing here yet. Use a wallpaper's three-dot menu → Collections to add it, or import while this collection is open.", t),
         ]
         .spacing(12)
         .into()
@@ -1373,7 +1377,7 @@ impl State {
         let entries = self.visible(|entry| entry.hidden);
         let collections: Vec<&Collection> = self.library.collections.iter().filter(|collection| collection.hidden).collect();
         let mut page = column![
-            text("Hidden things stay on disk and in their collections; they just don't show up. Unhide them from their ⋮ menu or page.")
+            text("Hidden things stay on disk and in their collections; they just don't show up. Unhide them from their three-dot menu or page.")
                 .size(13)
                 .color(t.muted_foreground),
             section("Wallpapers", t),
@@ -1439,7 +1443,7 @@ impl State {
             .spacing(8),
             crate::ui::rule(t),
             section("Organize", t),
-            toggler(entry.favorite).label("Favorite ★").on_toggle(move |favorite| Message::ToggleFavorite(id, favorite)),
+            toggler(entry.favorite).label("Favorite").on_toggle(move |favorite| Message::ToggleFavorite(id, favorite)),
             row![
                 text_input("Tags, separated by commas", &actions.tags).on_input(Message::ActionsTags).on_submit(Message::SaveTags(id)).padding(8).width(Length::Fill),
                 button(crate::ui::label("Save tags")).style(crate::ui::secondary).padding([8, 14]).on_press(Message::SaveTags(id)),

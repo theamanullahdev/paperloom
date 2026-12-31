@@ -78,6 +78,10 @@ impl compositor::Compositor for Compositor {
         Information { adapter: "CPU".into(), backend: "tiny-skia".into() }
     }
 
+    fn load_font(&mut self, font: std::borrow::Cow<'static, [u8]>) {
+        crate::fonts::load(font);
+    }
+
     fn present(&mut self, renderer: &mut Renderer, surface: &mut Surface, viewport: &Viewport, background_color: Color, on_pre_present: impl FnOnce()) -> Result<(), SurfaceError> {
         present(renderer, surface, viewport, background_color, on_pre_present)
     }

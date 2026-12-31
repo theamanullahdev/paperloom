@@ -27,8 +27,8 @@ mod stacks;
 
 use super::widgets_looks::{self, Previews, CARD};
 use super::widgets_online::{self, Catalog};
-use crate::theme;
 use crate::ui;
+use crate::{icons, theme};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -981,7 +981,7 @@ impl State {
             if let Some((label, message)) = &notice.action {
                 line = line.push(button(ui::label(label.as_str()).color(ui::on_accent())).style(ui::primary).on_press(message.clone()));
             }
-            line = line.push(button(ui::label("✕")).style(ui::ghost).on_press(Message::Dismiss));
+            line = line.push(button(ui::icon(icons::close(), 14.0, t.foreground)).style(ui::ghost).on_press(Message::Dismiss));
             page = page.push(
                 container(line)
                     .padding([10, 16])
@@ -1298,7 +1298,7 @@ impl State {
             if !placed.is_empty() {
                 let open = self.expanded == Some(entry.kind);
                 let count = if placed.len() == 1 { "1 on your desktop".to_string() } else { format!("{} on your desktop", placed.len()) };
-                actions = actions.push(button(ui::label(format!("{count} {}", if open { "▴" } else { "▾" }))).style(ui::secondary).on_press(Message::Expand(entry.kind)));
+                actions = actions.push(button(row![ui::label(count), ui::icon(if open { icons::chevron_down() } else { icons::chevron_right() }, 12.0, t.foreground)].spacing(6).align_y(Alignment::Center)).style(ui::secondary).on_press(Message::Expand(entry.kind)));
                 actions = actions.push(button(ui::label(if placed.len() == 1 { "Remove it" } else { "Remove all" })).style(ui::ghost).on_press(Message::RemoveKind(entry.kind)));
             }
             let mut body = column![
@@ -1379,17 +1379,17 @@ pub(super) fn card<'a, M: Clone + 'a>(handle: Option<&image::Handle>, name: Stri
 
 /// A card-sized button with a big plus: the next step after the last widget.
 fn add_card<'a>(t: theme::Tokens) -> Element<'a, Message> {
-    big_button("+", "Add a widget", "A clock, the date, a meter…", Message::AddWidgets, true, t)
+    big_button(text("+").size(40).color(t.primary), "Add a widget", "A clock, the date, a meter…", Message::AddWidgets, true, t)
 }
 
 fn more_looks_card<'a>(kind: String, t: theme::Tokens) -> Element<'a, Message> {
-    big_button("✦", "More looks", "From the online library", Message::MoreLooks(kind), false, t)
+    big_button(ui::icon(icons::globe(), 36.0, t.primary), "More looks", "From the online library", Message::MoreLooks(kind), false, t)
 }
 
 /// `tall`: as tall as a card with buttons (it sits among them).
-fn big_button<'a>(mark: &'static str, name: &'static str, detail: &'static str, message: Message, tall: bool, t: theme::Tokens) -> Element<'a, Message> {
+fn big_button<'a>(mark: impl Into<Element<'a, Message>>, name: &'static str, detail: &'static str, message: Message, tall: bool, t: theme::Tokens) -> Element<'a, Message> {
     button(
-        container(column![text(mark).size(40).color(t.primary), text(name).size(15).color(t.foreground), text(detail).size(12).color(t.muted_foreground)].spacing(4).align_x(Alignment::Center))
+        container(column![mark.into(), text(name).size(15).color(t.foreground), text(detail).size(12).color(t.muted_foreground)].spacing(4).align_x(Alignment::Center))
             .center_x(Length::Fixed(CARD.0 as f32 + 22.0))
             .center_y(Length::Fixed(CARD.1 as f32 + if tall { 104.0 } else { 64.0 })),
     )

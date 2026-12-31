@@ -30,9 +30,11 @@ impl Process {
         is_paperloom(&self.name)
     }
 
-    /// The wallpaper engine, or the player it starts. (Linux cuts names off at 15 letters.)
+    /// The wallpaper engine, or the player it starts, which calls itself
+    /// "paperloom-play". (Linux cuts names off at 15 letters.)
     pub fn is_engine(&self) -> bool {
-        self.name.to_lowercase().starts_with("paperloom-engin")
+        let name = self.name.to_lowercase();
+        name.starts_with("paperloom-engin") || name.starts_with("paperloom-play")
     }
 }
 
@@ -364,6 +366,17 @@ mod tests {
         assert!(found.running_for < Duration::from_secs(60));
         assert!(end(found.pid));
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn the_player_counts_as_the_wallpaper() {
+        let named = |name: &str| Process { pid: 1, parent: 0, name: name.into(), cpu: 0.0, memory: 0, resident: 0, read: 0, written: 0, running_for: Duration::ZERO };
+        for engine in ["paperloom-engin", "paperloom-engine.exe", "Paperloom-Engine", "paperloom-play"] {
+            assert!(named(engine).is_engine() && named(engine).is_paperloom(), "{engine}");
+        }
+        for other in ["paperloom-gui", "paperloom-widge", "paperloom-mcp", "ffmpeg"] {
+            assert!(!named(other).is_engine(), "{other}");
+        }
     }
 
     #[cfg(target_os = "linux")]
