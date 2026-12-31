@@ -1,0 +1,24 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Thu, 31 Dec 2026 07:03:01 +0000
+Description: Paperloom live wallpapers
+Label: Paperloom
+Origin: Paperloom
+Suite: stable
+MD5Sum:
+ 77c4fc4b1869b07f0180d454f49c4deb              181 Release
+ 333ea881673087ffff44754009e40691             1166 main/binary-amd64/Packages
+ 774dd80a728f0f5d6df507b66061ac2d              790 main/binary-amd64/Packages.gz
+SHA1:
+ 89b41da46db14b8a5fdcb2f87fc233e60ce915cf              181 Release
+ e604a4c24060d85085aa1878329f0acc84193c84             1166 main/binary-amd64/Packages
+ 0f4f935913d746b6c0d73246a93d4c0d42828edb              790 main/binary-amd64/Packages.gz
+SHA256:
+ 6d671c595df27a887f85bd11496d77405f1d7f116e2161e7044067d671cef31a              181 Release
+ 8d3b4286bf8072aa61602aa7ffc5a81cc4749b460fe55e16b23278ceb976202c             1166 main/binary-amd64/Packages
+ dcee52a43d762e764a7d0cd05435c322bc852293899548da0ee424216a8ca1bc              790 main/binary-amd64/Packages.gz
+SHA512:
+ b93e724011d81fbf9518ed3183b143dfb9c50fd13519b58288c1bc3ed07efe1536cdf966c2650545c895a7d364fc6e44d8a0a5f68a155061816433293ca171ce              181 Release
+ 04586d4562ce781f0348e4d0c3f85ecacb0867a8c48c8fc70ed3c8dfae78e6c086e2dc63cd2be25991aa1a4a49d00c06435b787bf56c22003504ec3174803c03             1166 main/binary-amd64/Packages
+ fec35d3e065481068344c8663fa74cb1beb8db2540019829327bdf5a60f655414a0ae4fda4c21e9591709c7aebdad7f14c965feab7431d8f21656b28deee438f              790 main/binary-amd64/Packages.gz
